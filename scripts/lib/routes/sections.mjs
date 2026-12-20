@@ -1,0 +1,383 @@
+// Read and mutate native system-prompt sections.
+//
+// v0.4.0：段落清单按 **Agent 预设** 分开读、分开记 tag。
+//   · GET  `?agentPreset=<id>` → 读该预设此刻的原生段落（活着的会话优先，
+//     没有就走预设 scope 冷读），并用该预设对应变体的 tag 清单做投影；
+//   · 不带参数时退回「默认 Agent 预设」，不再随手拿第一条存活会话。
+//   · 改写**正文**仍然全局共享一份（state.sectionOverrides）。
+function storedRewriteRows(overrides) {
+  return Object.entries(overrides ?? {}).map(([name, override]) => ({
+    name,
+    index: null,
+    status: "pending",
+    drifted: false,
+    driftAcknowledged: override?.acceptedDrift === true,
+    original: override?.original ?? "",
+    originalHash: override?.originalHash ?? "",
+    basedOn: override?.original ?? "",
+    basedOnHash: override?.originalHash ?? "",
+    action: "replace",
+    text: override?.text ?? "",
+    savedAt: override?.savedAt ?? "",
+  }));
+}
+
+export async function handleSections(request, url, deps) {
+  const {
+    SECTIONS_PATH,
+    injector,
+    readState,
+    presetForSession,
+    projectSelection,
+    findEmptySlots,
+    SECTION_SLOTS,
+    OVERRIDE_ACTIONS,
+    presetSignature,
+    diag,
+    jsonOf,
+    writeState,
+    editActivePresetSelection,
+    normalizeSelection,
+    applySelectionEdit,
+    makeOverride,
+    variantOf,
+    readSectionsForPreset,
+    agentPresetOfSession,
+    defaultAgentPreset,
+    agentPresetName,
+    listAgentPresets,
+    syncInjector,
+  } = deps;
+  if (url.pathname !== SECTIONS_PATH) return null;
+  const sessionId = url.searchParams.get("session") ?? undefined;
+
+  // 先把 Agent 预设名单读一次（填缓存）—— 否则「默认预设」这一刻还是 null，
+  // 就只能退回「随便找一条存活会话」的老行为。
+  if (typeof listAgentPresets === "function") {
+    try {
+      await listAgentPresets();
+    } catch {
+      /* 没有这个服务就按「只有通用」处理 */
+    }
+  }
+
+  /** 这次读/写的是哪个 Agent 预设（缺省 = 默认预设）。 */
+  function targetAgentPreset(body) {
+    const fromBody = body && typeof body.agentPreset === "string" ? body.agentPreset : "";
+    const fromQuery = url.searchParams.get("agentPreset") ?? "";
+    const fromSession = typeof agentPresetOfSession === "function" ? agentPresetOfSession(sessionId) : null;
+    const fallback = typeof defaultAgentPreset === "function" ? defaultAgentPreset() : null;
+    return fromBody || fromQuery || fromSession || fallback || null;
+  }
+
+  /** 该 Agent 预设的原生段落；活着的会话优先，其次冷读预设 scope。 */
+  async function nativeSections(agentPreset) {
+    if (agentPreset && typeof readSectionsForPreset === "function") {
+      const found = await readSectionsForPreset(agentPreset);
+      if (found && found.outcome === "ok") return found;
+      if (found) return found; // 有结论（比如 assemble 抛错）就照它报
+      // 冷读拿不到：退回「按会话读」，但把没读到的原因留给调用方判断
+      return null;
+    }
+    return injector.listSections(sessionId);
+  }
+
+  /** 生效的预设 + 该 Agent 预设的变体（tag 清单）。 */
+  function activeSelection(agentPreset) {
+    const state = readState();
+    const foundPreset = presetForSession({
+      sessionId,
+      assignments: state.assignments,
+      global: state.global,
+      presets: state.presets,
+    });
+    const variant = foundPreset?.preset ? variantOf(foundPreset.preset, agentPreset) : null;
+    return {
+      state,
+      foundPreset,
+      variant,
+      sel: {
+        ...(variant ? variant.selection : normalizeSelection(null)),
+        sections: state.sectionOverrides ?? {},
+      },
+    };
+  }
+
+  function viewOf({ agentPreset, found, state, sel }) {
+    const liveTextOf = (name) => found.sections.find((s) => s.name === name)?.text ?? "";
+    const indexOf = (name) => found.sections.findIndex((s) => s.name === name);
+    const asRow = (row, status) => {
+      const ov = state.sectionOverrides?.[row.name];
+      return {
+        name: row.name,
+        index: indexOf(row.name),
+        status,
+        drifted: row.drifted === true,
+        driftAcknowledged: ov?.acceptedDrift === true,
+        original: liveTextOf(row.name),
+        originalHash: "",
+        basedOn: ov?.original ?? "",
+        basedOnHash: "",
+        action: status === "apply" || status === "pending" ? "replace" : null,
+        text: row.text ?? "",
+        savedAt: ov?.savedAt ?? "",
+      };
+    };
+    const projected = projectSelection({
+      native: found.sections.map((s) => ({ name: s.name, text: s.text ?? "" })),
+      selection: sel,
+    });
+    const appliedRows = projected.plan
+      .filter((r) => r.mode === "edited" || r.mode === "dropped")
+      .map((r) => asRow(r, "apply"));
+    const pendingRows = projected.plan.filter((r) => r.mode === "pending").map((r) => asRow(r, "pending"));
+    const untouchedRows = projected.plan.filter((r) => r.mode === "native").map((r) => asRow(r, "untouched"));
+    const staleRows = (projected.stale ?? []).map((r) => asRow(r, "stale"));
+    return {
+      outcome: "ok",
+      agentPreset: agentPreset ?? null,
+      agentPresetName: typeof agentPresetName === "function" && agentPreset ? agentPresetName(agentPreset) : "",
+      sectionSource: found.source ?? "session",
+      agentId: found.agentId ?? null,
+      summary: appliedRows.length > 0 ? `改 ${appliedRows.length} 段` : "全部原生",
+      applied: appliedRows,
+      pending: pendingRows,
+      drifted: appliedRows.filter((r) => r.drifted),
+      stale: staleRows,
+      untouched: untouchedRows,
+      availableNative: found.sections.map((s) => s.name),
+      excludedSections: Array.isArray(sel?.excluded) ? sel.excluded : [],
+      emptySlots: findEmptySlots(found.sections),
+      slotTotal: SECTION_SLOTS.length,
+      globalOverrides: state.sectionOverrides ?? {},
+      sessionOverrides: {},
+      effectiveOverrides: {},
+      effectivePresetId: null,
+      effectivePresetSignature: null,
+      counts: {
+        applied: appliedRows.length,
+        drifted: appliedRows.filter((r) => r.drifted).length,
+        stale: staleRows.length,
+        untouched: untouchedRows.length,
+        total: found.sections.length,
+      },
+      actions: OVERRIDE_ACTIONS,
+    };
+  }
+
+  if (request.method === "GET") {
+    const agentPreset = targetAgentPreset(null);
+    const found = await nativeSections(agentPreset);
+    const { state, foundPreset, sel } = activeSelection(agentPreset);
+    if (!found || found.outcome !== "ok") {
+      const pendingRows = storedRewriteRows(state.sectionOverrides);
+      return jsonOf({
+        outcome: "stored-only",
+        error:
+          (found && found.error) ||
+          (agentPreset
+            ? `读不到「${agentPreset}」这个 Agent 预设的原生段落 —— 打开一个使用它的会话，或稍后再试。`
+            : "当前没有打开的会话，暂时无法读取原生系统提示词。"),
+        agentPreset: agentPreset ?? null,
+        agentPresetName: typeof agentPresetName === "function" && agentPreset ? agentPresetName(agentPreset) : "",
+        agentId: (found && found.agentId) ?? null,
+        summary: pendingRows.length > 0 ? `已保存 ${pendingRows.length} 段改写` : "等待读取原生段落",
+        applied: [],
+        pending: pendingRows,
+        drifted: [],
+        stale: [],
+        untouched: [],
+        availableNative: [],
+        excludedSections: Array.isArray(sel?.excluded) ? sel.excluded : [],
+        emptySlots: [],
+        slotTotal: SECTION_SLOTS.length,
+        globalOverrides: state.sectionOverrides ?? {},
+        sessionOverrides: {},
+        effectiveOverrides: {},
+        effectivePresetId: foundPreset?.id ?? null,
+        effectivePresetSignature: foundPreset?.preset ? presetSignature(foundPreset.preset) : null,
+        counts: { applied: 0, drifted: 0, stale: 0, untouched: 0, total: pendingRows.length },
+        actions: OVERRIDE_ACTIONS,
+      });
+    }
+    diag.lastSections = found.outcome;
+    const view = viewOf({ agentPreset, found, state, sel });
+    view.effectivePresetId = foundPreset?.id ?? null;
+    view.effectivePresetSignature = foundPreset?.preset ? presetSignature(foundPreset.preset) : null;
+    return jsonOf(view);
+  }
+
+  if (request.method === "POST") {
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      diag.lastSections = "bad-json";
+      return jsonOf({ error: "请求体不是合法 JSON" }, 400);
+    }
+
+    const name = typeof body?.name === "string" ? body.name : "";
+    const action = typeof body?.action === "string" ? body.action : "";
+    if (!name) {
+      diag.lastSections = "missing-name";
+      return jsonOf({ error: "缺少 name" }, 400);
+    }
+    if (!["restore", "replace", "delete", "disable", "acknowledge"].includes(action)) {
+      diag.lastSections = "bad-action";
+      return jsonOf(
+        {
+          error: `action 必须是 replace / delete / disable / restore / acknowledge，收到 ${JSON.stringify(action)}`,
+        },
+        400,
+      );
+    }
+    if (action === "replace" && typeof body?.text !== "string") {
+      diag.lastSections = "missing-text";
+      return jsonOf({ error: "replace 需要 text" }, 400);
+    }
+
+    const agentPreset = targetAgentPreset(body);
+    const foundLive = await nativeSections(agentPreset);
+    const live = foundLive && foundLive.outcome === "ok"
+      ? foundLive.sections.find((s) => s.name === name)
+      : undefined;
+    const before = readState();
+    const previousOverride = before.sectionOverrides?.[name];
+    const liveText = typeof live?.text === "string" ? live.text : previousOverride?.original ?? "";
+    if (
+      ((action === "replace" && !previousOverride) || action === "disable") &&
+      live === undefined
+    ) {
+      diag.lastSections = "unknown-section";
+      return jsonOf(
+        {
+          error:
+            `在 Agent 预设「${agentPreset ?? "默认"}」里找不到段落 ${name}` +
+            " —— 它可能刚被官方删掉/改名，或这个预设本来就没有这一段。",
+          knownNames: foundLive && foundLive.outcome === "ok" ? foundLive.sections.map((s) => s.name) : [],
+          agentPreset: agentPreset ?? null,
+        },
+        404,
+      );
+    }
+
+    let wroteTo = null;
+
+    if (action === "replace") {
+      writeState({
+        sectionOverrides: {
+          ...before.sectionOverrides,
+          [name]: makeOverride({ action: "replace", text: body.text, original: liveText }),
+        },
+      });
+    } else if (action === "delete" || action === "restore") {
+      const nextOverrides = { ...before.sectionOverrides };
+      delete nextOverrides[name];
+      // tag 清单按 Agent 预设分开存 —— 还原要把**所有**预设、**所有**变体里
+      // 这一段都清掉（改写正文只有一份，留着半截 tag 会变成「空了却还占位」）。
+      const nextPresets = {};
+      for (const [id, preset] of Object.entries(before.presets)) {
+        const clean = (sel) => {
+          const one = normalizeSelection(sel);
+          const nextSections = { ...one.sections };
+          delete nextSections[name];
+          return {
+            ...one,
+            listed: one.listed.filter((item) => item !== name),
+            sections: nextSections,
+          };
+        };
+        const byAgentPreset = {};
+        for (const [ap, content] of Object.entries(preset.byAgentPreset ?? {})) {
+          byAgentPreset[ap] = { ...content, selection: clean(content.selection) };
+        }
+        nextPresets[id] = {
+          ...preset,
+          selection: clean(preset.selection),
+          byAgentPreset,
+        };
+      }
+      writeState({ sectionOverrides: nextOverrides, presets: nextPresets });
+      syncInjector?.();
+    } else if (action === "acknowledge") {
+      if (!before.sectionOverrides?.[name]) {
+        diag.lastSections = "acknowledge-missing";
+        return jsonOf({ error: `段落 ${name} 没有改动记录，无从确认` }, 404);
+      }
+      writeState({
+        sectionOverrides: {
+          ...before.sectionOverrides,
+          [name]: { ...before.sectionOverrides[name], acceptedDrift: true },
+        },
+      });
+    } else if (action === "disable") {
+      const r = editActivePresetSelection({
+        sessionId,
+        fallbackToGlobal: true,
+        agentPreset,
+        edit: (sel) =>
+          applySelectionEdit({
+            native: [{ name, text: liveText }],
+            selection: sel,
+            name,
+            action: "exclude",
+          }),
+      });
+      if (!r.ok) {
+        diag.lastSections = r.outcome;
+        return jsonOf({ ok: false, outcome: r.outcome, error: r.error }, 409);
+      }
+      wroteTo = r;
+    }
+
+    const stateAfter = readState();
+    const foundAfter = await nativeSections(agentPreset);
+    if (!foundAfter || foundAfter.outcome !== "ok") {
+      const pendingRows = storedRewriteRows(stateAfter.sectionOverrides);
+      return jsonOf({
+        ok: true,
+        action,
+        name,
+        outcome: "stored-only",
+        agentPreset: agentPreset ?? null,
+        error: (foundAfter && foundAfter.error) || "原生段落暂时读不到，已保存改写正文。",
+        summary: pendingRows.length > 0 ? `已保存 ${pendingRows.length} 段改写` : "等待读取原生段落",
+        applied: [],
+        pending: pendingRows,
+        drifted: [],
+        stale: [],
+        untouched: [],
+        availableNative: [],
+        excludedSections: [],
+        emptySlots: [],
+        globalOverrides: stateAfter.sectionOverrides ?? {},
+        counts: { applied: 0, drifted: 0, stale: 0, untouched: 0, total: pendingRows.length },
+      });
+    }
+    const { foundPreset: foundPreset2, sel: selAfter, variant: variant2 } = activeSelection(agentPreset);
+    const view = viewOf({ agentPreset, found: foundAfter, state: stateAfter, sel: selAfter });
+    diag.lastSections = `${action}:ok`;
+    return jsonOf({
+      ...view,
+      ok: true,
+      action,
+      name,
+      ...(wroteTo
+        ? {
+            wroteTo: {
+              presetId: wroteTo.presetId,
+              via: wroteTo.via,
+              fellBack: wroteTo.fellBack === true,
+              wroteTo: wroteTo.wroteTo ?? (agentPreset ? agentPreset : "generic"),
+            },
+          }
+        : {}),
+      effectivePresetId: foundPreset2?.id ?? null,
+      effectivePresetSignature: foundPreset2?.preset ? presetSignature(foundPreset2.preset) : null,
+      variantOwn: variant2 ? variant2.own : false,
+      excludedSections: Array.isArray(selAfter?.excluded) ? selAfter.excluded : [],
+    });
+  }
+
+  return null;
+}

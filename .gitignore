@@ -1,0 +1,26 @@
+# 依赖与打包产物
+node_modules/
+*.tgz
+*.tar.gz
+
+# 本地备份、临时文件（插件运行时会生成 .tmp / .bak-* 快照）
+*.tmp
+*.bak
+*.bak-*
+*.bak.json
+*.orig
+*.rej
+*.log
+
+# 用户数据（正常都在 $DSH_HOME 下，这里只防手滑放进仓库）
+/-state.json
+/*-state.json
+/*-heartbeat.json
+/prompts/
+
+# 编辑器 / 系统杂物
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

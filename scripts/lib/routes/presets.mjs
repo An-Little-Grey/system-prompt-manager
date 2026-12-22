@@ -35,6 +35,10 @@ export async function handlePresets(request, url, deps) {
     agentPresetName,
     getNotices,
     agentPresetOfSession,
+    storeOf,
+    serializePresetBundle,
+    parsePresetBundle,
+    dshVersion,
   } = deps;
   if (url.pathname !== PRESETS_PATH) return null;
   const ctx = deps.ctx;
@@ -102,6 +106,54 @@ export async function handlePresets(request, url, deps) {
   }
 
   if (request.method === "GET") {
+    // ── 导出成 Markdown 预设包（?export=1&id=<预设 id>）────────────────────
+    // 一次导出**整条预设**：通用层 + 每个 Agent 预设的变体 + 用到的改写正文。
+    if (url.searchParams.get("export") === "1") {
+      const id = url.searchParams.get("id") || "";
+      const exporting = readState();
+      const preset = exporting.presets[id];
+      if (!preset) {
+        diag.lastPresets = "export-unknown-preset";
+        return jsonOf({ error: "没有这条预设", known: Object.keys(exporting.presets) }, 404);
+      }
+      const library = libraryOf(ctx);
+      const usedIds = new Set(Array.isArray(preset.prompts) ? preset.prompts : []);
+      const variants = preset.byAgentPreset ?? {};
+      for (const variant of Object.values(variants)) {
+        for (const pid of variant?.prompts ?? []) usedIds.add(pid);
+      }
+      // 缺正文的条目（库被删过）跳过，不让整次导出失败。
+      const prompts = [...usedIds].map((pid) => library.resolve(pid)).filter(Boolean);
+      // 改写正文：任何一层勾过就带上，否则导入方会「有 tag 没正文」。
+      const listed = new Set(preset.selection?.listed ?? []);
+      for (const variant of Object.values(variants)) {
+        for (const name of variant?.selection?.listed ?? []) listed.add(name);
+      }
+      const sectionOverrides = Object.fromEntries(
+        Object.entries(exporting.sectionOverrides ?? {}).filter(([name]) => listed.has(name)),
+      );
+      let markdown;
+      try {
+        markdown = serializePresetBundle({
+          preset,
+          prompts,
+          sectionOverrides,
+          dshVersion: typeof dshVersion === "function" ? dshVersion() : null,
+        });
+      } catch (err) {
+        diag.lastPresets = "export-failed";
+        return jsonOf({ error: err?.message ?? String(err) }, 400);
+      }
+      diag.lastPresets = `export:${id}`;
+      return new Response(markdown, {
+        headers: {
+          "content-type": "text/markdown; charset=utf-8",
+          "content-disposition": `attachment; filename="${encodeURIComponent(preset.name || "preset")}.md"`,
+          "cache-control": "no-store",
+        },
+      });
+    }
+
     const s = readState();
     const agentPreset = sessionAgentPreset();
     return jsonOf({
@@ -160,6 +212,143 @@ export async function handlePresets(request, url, deps) {
     /** 这次写的是哪个 Agent 预设的变体（null = 通用）。 */
     const targetAgentPreset =
       typeof body?.agentPreset === "string" && body.agentPreset ? body.agentPreset : null;
+
+    // ── 导入 Markdown 预设包：先预览（import-preview）再落盘（import-commit）──
+    //
+    // 两段式是**故意的**：导入会写提示词库 + 预设 + 改写正文三处，
+    // 一定要让用户先看见「包里有什么、跟现有的撞不撞」，再决定写不写。
+    if (action === "import-preview" || action === "import-commit") {
+      let bundle;
+      try {
+        bundle = parsePresetBundle(body?.markdown);
+      } catch (err) {
+        diag.lastPresets = "import-bad-bundle";
+        return jsonOf({ error: err?.message ?? String(err) }, 400);
+      }
+      const incoming = bundle.preset;
+      const state = readState();
+      const library = libraryOf(ctx);
+      const store = storeOf(ctx);
+      if (!library || !store) {
+        diag.lastPresets = "import-no-library";
+        return jsonOf({ error: "提示词库还没就绪，稍后再试" }, 503);
+      }
+      const rawEntries = typeof library.raw === "function" ? library.raw() || [] : [];
+      const existingById = new Map(rawEntries.map((entry) => [entry.id, entry]));
+
+      const promptConflicts = [];
+      for (const p of incoming.prompts) {
+        if (!existingById.has(p.id)) continue;
+        const current = library.resolve(p.id)?.text ?? "";
+        if (current !== p.text) {
+          promptConflicts.push({ id: p.id, name: p.name, type: "prompt", reason: "正文不同" });
+        }
+      }
+      const sectionConflicts = [];
+      for (const [name, value] of Object.entries(incoming.sectionOverrides ?? {})) {
+        const current = state.sectionOverrides?.[name];
+        if (current && current.text !== value.text) {
+          sectionConflicts.push({ name, type: "section", reason: "改写正文不同" });
+        }
+      }
+      const preview = {
+        name: incoming.name,
+        prompts: incoming.prompts.length,
+        rewrites: Object.keys(incoming.sectionOverrides ?? {}).length,
+        variants: Object.keys(incoming.byAgentPreset ?? {}).length,
+        formatVersion: bundle.version,
+        dshVersion: bundle.dshVersion,
+        conflicts: {
+          name: Object.values(state.presets).some((p) => p.name === incoming.name),
+          prompts: promptConflicts,
+          sections: sectionConflicts,
+        },
+      };
+      if (action === "import-preview") {
+        diag.lastPresets = "import-preview";
+        return jsonOf({ ok: true, preview });
+      }
+
+      const rename =
+        typeof body?.name === "string" && body.name.trim() ? body.name.trim() : incoming.name;
+      const taken = new Set(existingById.keys());
+      const promptIdMap = {};
+      for (const p of incoming.prompts) {
+        let id = p.id;
+        // 同 id 且正文不同 → 另存一份，**不覆盖**用户现有的那条。
+        if (existingById.has(id) && (library.resolve(id)?.text ?? "") !== p.text) {
+          let n = 2;
+          id = `${p.id}-imported`;
+          while (taken.has(id)) id = `${p.id}-imported-${n++}`;
+        }
+        promptIdMap[p.id] = id;
+        if (!taken.has(id)) {
+          const result = store.save({
+            id,
+            name: p.name,
+            description: p.description,
+            mode: p.mode,
+            text: p.text,
+            after: p.after,
+          });
+          if (!result?.ok) {
+            diag.lastPresets = "import-save-prompt-failed";
+            return jsonOf({ error: result?.error || `提示词「${id}」写入失败` }, 400);
+          }
+          taken.add(id);
+        }
+      }
+      if (typeof library.reload === "function") library.reload();
+
+      const mapIds = (ids) => (Array.isArray(ids) ? ids : []).map((x) => promptIdMap[x] || x);
+      const remapAnchors = (anchors) =>
+        Object.fromEntries(
+          Object.entries(anchors ?? {}).map(([pid, after]) => [promptIdMap[pid] || pid, after]),
+        );
+
+      let preset = capturePreset({
+        name: rename,
+        note: incoming.note || "",
+        prompts: mapIds(incoming.genericPrompts),
+        selection: normalizeSelection(incoming.selection),
+        anchors: remapAnchors(incoming.anchors),
+      });
+      for (const [agentPreset, variant] of Object.entries(incoming.byAgentPreset ?? {})) {
+        preset = setVariant(preset, agentPreset, {
+          prompts: mapIds(variant.prompts),
+          selection: normalizeSelection(variant.selection),
+          anchors: remapAnchors(variant.anchors),
+        });
+      }
+
+      const id = presetId(rename, Object.keys(state.presets));
+      const sections =
+        body?.overwriteSections === true
+          ? incoming.sectionOverrides
+          : Object.fromEntries(
+              Object.entries(incoming.sectionOverrides ?? {}).filter(
+                ([name]) => !sectionConflicts.some((x) => x.name === name),
+              ),
+            );
+      writeState({
+        presets: { ...state.presets, [id]: preset },
+        sectionOverrides: { ...state.sectionOverrides, ...sections },
+      });
+      syncInjector(ctx);
+      diag.lastPresets = `import:${id}`;
+      return jsonOf({
+        ok: true,
+        id,
+        name: rename,
+        formatVersion: bundle.version,
+        preview,
+        applied: {
+          prompts: incoming.prompts.length,
+          rewrites: Object.keys(sections).length,
+          variants: Object.keys(incoming.byAgentPreset ?? {}).length,
+        },
+      });
+    }
 
     const readContent = () => {
       const out = {};

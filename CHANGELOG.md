@@ -27,6 +27,54 @@
 
 ---
 
+## v0.6.0 — 合入上游 0.4.0 的 Markdown 预设导入导出；更正基点版本
+
+**背景**：本仓库的基点其实是上游 **v0.3.9**，不是之前文档里写的 v0.4.0（见下面「版本号撞车」）。
+这一版把上游 0.4.0 唯一的新功能 —— 预设的 Markdown 导入导出 —— 补齐。
+
+### 新增：预设 Markdown 导入导出
+
+- 入口：「提示词组合」卡片的「更多」菜单 →「导入预设（Markdown）」/「导出当前预设（Markdown）」。
+- 格式：Markdown 正文 + 一个 ```json dsh-prompt-preset 代码块。JSON 块是**纯数据**，
+  导入只做 `JSON.parse` 与字段校验 —— 不执行 Markdown、不跑任何命令、不碰文件系统。
+- **两段式**：先 `import-preview` 回答「包里有什么、跟现有的撞不撞」，确认后才 `import-commit`；
+  导入**不会自动启用**预设。
+- 冲突策略（一律不覆盖用户现有内容）：
+  - 提示词同 id 但正文不同 → 另存 `<id>-imported`（再撞就 `-imported-2`…），原条目不动；
+  - 同名预设 → 新预设自动改名；
+  - 改写正文不同 → 默认保留本地正文，只有 `overwriteSections: true` 才覆盖。
+- 上限 1 MB；坏包一律 400 并给出可读原因。
+- 扩展为 format **version 2**：在上游 v1 之上多 `genericPromptIds`、`anchors`、`byAgentPreset`，
+  即**按 Agent 预设的变体和拖动锚点也一起导出**。v1 文件仍可直接导入（变体为空）；
+  只认 v1 的旧版本读到 v2 会明确报「不支持的预设格式版本」，不会装错。
+
+### 为什么格式要自己扩一版
+
+上游 v1 里 `preset.prompts` 就是「这条预设挂的全部提示词」—— 它没有变体的概念。
+我们的模型里通用层与每个 Agent 预设各有一份清单，照抄 v1 会把变体**静默丢掉**，
+导入方只看到通用那份。所以导出写 v2。
+
+### 更正文档里的基点
+
+- README / `package.json` 的 `dsh_origin` / 本文件，都改成「基于上游 **v0.3.9**」。
+- 依据：本文件里 v0.3.9 及更早的 973 行与 npm `dsh-prompt-easymanager@0.3.9` **逐字节相同**；
+  文件构成也与 0.3.9 包同构（没有 `.github`、没有上游那套 `scripts/*_test.mjs`）；
+  上游 GitHub 的 `v0.3.9` tag 与 npm 0.3.9 包 **37 个共有文件全部一致**。
+
+### 版本号撞车（重要）
+
+上游的 0.4.0 是「支持预设 Markdown 导入导出」，我们的 0.4.0 是「按 Agent 预设分别存提示词」——
+**同一个号，内容不同**。以后合并上游时不要按版本号对，按功能对。
+
+### 验证
+
+- `npm test` 新增 `test/transfer.mjs` 12 项：round-trip（变体 + 锚点 + 改写正文）、读 v1、
+  坏包（超大 / 错格式 / 未知版本 / 重复 id / 变体引用缺失）、预览不落盘、落盘不自动启用、
+  两类冲突、导出只带被勾选的改写、未知预设 404。
+- 宿主入口在临时 `DSH_HOME` 下干跑：插件正常进入 `phase: ready`（见 `test/independence.mjs`）。
+
+---
+
 ## v0.5.1 — 修复 DSH 0.3 下个人提示词段落缺 `order` 导致消息发送失败
 
 **现象**：给 Agent 发送消息时报 `session event "system/message" carries non-JSON-serializable data`。
@@ -38,7 +86,7 @@
 **验证**：模拟原生段落 + 三条锚点提示词调用 `mergePromptsIntoSections()`，所有插入段落均获得有限数值 `order`，顺序符合锚点预期。
 
 **开源**：本版也是**首次在 GitHub 公开发布**的版本（MIT，基于上游
-`XialerMoies/dsh-prompt-easymanager` v0.4.0 独立维护，上游作者未参与）。仓库新增
+`XialerMoies/dsh-prompt-easymanager` v0.3.9 独立维护，上游作者未参与）。仓库新增
 `test/`（33 项自测）、`.gitignore`；README 与 `docs/install.md` 改成「成品 tgz / GitHub 源码 /
 `link:` 本地」三种安装方式，并注明本插件无 `prepare` 脚本、不触发 pnpm 的 `allowBuilds`。
 

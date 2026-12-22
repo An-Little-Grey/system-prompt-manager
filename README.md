@@ -8,7 +8,11 @@ DeepSeek Harness（DSH）的**系统提示词管理器**插件：把「个人提
 ## 来源与授权
 
 本仓库是 [XialerMoies/dsh-prompt-easymanager](https://github.com/XialerMoies/dsh-prompt-easymanager) 的衍生分支，
-基于上游 **v0.4.0**（MIT）。上游作者**未参与**本仓库的维护，本仓库的问题请提到本仓库的 Issues，不要打扰上游。
+基于上游 **v0.3.9**（MIT）独立维护。上游作者**未参与**本仓库的维护，本仓库的问题请提到本仓库的 Issues，不要打扰上游。
+
+> ⚠️ **版本号撞车**：上游的 0.4.0 是「支持预设 Markdown 导入导出」，本仓库的 0.4.0 是
+> 「按 Agent 预设分别存提示词」—— 同一个号、内容不同。合并上游改动时请按功能对，不要按版本号对。
+> 上游 0.4.0 的那个导入导出功能，已在本仓库 **v0.6.0** 里补齐（并扩展到导出 Agent 预设变体）。
 
 `LICENSE` 保留上游的版权署名（MIT / Copyright (c) 2026 Minglink），这是 MIT 允许再分发的前提。
 
@@ -23,13 +27,14 @@ DeepSeek Harness（DSH）的**系统提示词管理器**插件：把「个人提
 | 预览搬到设置页 | 显示当前 Agent 预设下模型最终收到的完整系统提示词，并标出哪些段落是本插件注入的 |
 | 修 DSH 0.3 的消息发送失败 | 插入的段落补上数值 `order`，否则 `system/message` 会因 `order: undefined` 被判为非 JSON 可序列化 |
 | 坏数据先备份再处理 | 读到坏数据会先备份成 `…state.json.bak-<时间>-<原因>.json`，再修活动配置 |
+| 预设 Markdown 导入导出 | 把一条预设（含 Agent 预设变体、锚点、改写正文）导出成可读的 Markdown 文件；导入前先预览冲突，不自动启用 |
 
 ## 安装
 
 从 [Releases](https://github.com/An-Little-Grey/system-prompt-manager/releases) 下载 `system-prompt-manager-<版本>.tgz`，然后：
 
 ```bash
-dsh plugin --profile <profile> add ./system-prompt-manager-0.5.1.tgz
+dsh plugin --profile <profile> add ./system-prompt-manager-<版本>.tgz
 ```
 
 直接从源码装（会装在 profile 的 `node_modules` 下）：
@@ -56,6 +61,18 @@ dsh plugin --profile <profile> add github:An-Little-Grey/system-prompt-manager
 3. **原生段落**：可以改写正文（独立保存）或关闭该段；勾选状态记在预设里。
 4. **预览**：看模型最终收到的完整系统提示词。
 
+### 导入 / 导出预设
+
+「提示词组合」卡片右上角的「更多」菜单里：
+
+- **导出当前预设（Markdown）**：把这条预设写成 `名字.md`，可直接发给别人或进版本库。
+  文件里是一个 JSON 代码块（纯数据），路径写的是**人类可读的 Markdown**。
+- **导入预设（Markdown）**：选文件后**先出预览**（几条提示词、几段改写、几个 Agent 预设变体、
+  跟现有的哪些撞了），点「导入」才真正写入。导入**不会自动启用**该预设。
+
+冲突一律不覆盖你的现有内容：提示词同 id 但正文不同会另存成 `id-imported`；同名预设会自动改名；
+系统提示词改写正文不同时保留本地版本。
+
 ## 数据在哪
 
 所有用户数据都在 `$DSH_HOME` 下，**卸载插件不会删除**：
@@ -80,7 +97,7 @@ dsh plugin --profile <profile> add github:An-Little-Grey/system-prompt-manager
 ## 开发
 
 ```bash
-npm test              # 33 项：20 项逻辑/路由 + 13 项「独立于旧插件」专项
+npm test              # 45 项：20 项逻辑/路由 + 13 项「独立于旧插件」+ 12 项导入导出
 npm run check:identity # 包名 / 客户端 chunk 注册 id / 路由 / 版本 四处对齐
 npm run bump:rev       # 改了 client.*.js 分块后跑一次，让浏览器重新拉分块
 ```
@@ -94,7 +111,8 @@ client.*.js           客户端分块（编辑器 / 预览 / 选择器 / 提示�
 cordis.patch.yml      bundle patch
 scripts/lib/**        宿主侧的纯逻辑模块 + 路由处理
 scripts/check-identity.mjs  身份一致性检查
-test/*.mjs            自测（不启动 DSH，用临时目录）
+scripts/lib/preset-transfer.mjs  Markdown 预设包的序列化/校验
+test/*.mjs            自测（不启动 DSH，用临时目录/内存假库）
 docs/install.md       安装、更新、卸载、迁移、排错
 CHANGELOG.md          版本记录（每条都写「改了什么、为什么」）
 ```

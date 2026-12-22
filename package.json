@@ -1,6 +1,6 @@
 {
   "name": "system-prompt-manager",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "给 DeepSeek Harness 用的系统提示词管理器：把「个人提示词 + 系统提示词改动」存成预设，按 Agent 预设分别管理，并能改写、关闭、还原 DSH 的原生段落，还能看清模型实际收到的最终提示词。",
   "type": "module",
   "main": "./index.js",
@@ -67,25 +67,26 @@
     "docs/permissions.md",
     "docs/install.md",
     "scripts/check-identity.mjs",
-    "scripts/lib/state-inherit.mjs"
+    "scripts/lib/state-inherit.mjs",
+    "scripts/lib/preset-transfer.mjs"
   ],
   "scripts": {
     "harness:check": "node scripts/check-identity.mjs",
     "bump:rev": "node scripts/bump-client-rev.mjs",
-    "test": "node test/run.mjs && node test/independence.mjs",
+    "test": "node test/run.mjs && node test/independence.mjs && node test/transfer.mjs",
     "pack:check": "npm pack --dry-run",
     "prepack": "node scripts/bump-client-rev.mjs",
     "check:identity": "node scripts/check-identity.mjs"
   },
   "dsh_origin": {
-    "note": "本包是 XialerMoies/dsh-prompt-easymanager（MIT）的衍生分支，基于上游 v0.4.0 之后独立维护；上游作者未参与本仓库维护。",
+    "note": "本包是 XialerMoies/dsh-prompt-easymanager（MIT）的衍生分支，基于上游 v0.3.9 独立维护；上游作者未参与本仓库维护。注意上游的 0.4.0 与本包的 0.4.0 撞号但内容不同。",
     "forkOf": "https://github.com/XialerMoies/dsh-prompt-easymanager",
-    "basedOn": "0.4.0"
+    "basedOn": "0.3.9"
   },
   "dsh": {
     "id": "system-prompt-manager",
     "name": "系统提示词管理",
-    "version": "0.5.1",
+    "version": "0.6.0",
     "bundle": {
       "patch": "./cordis.patch.yml"
     },

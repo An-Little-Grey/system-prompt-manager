@@ -34,6 +34,8 @@ window.__ModuleLoader__.load({
       var IconEllipsisOutlineRegular = api.ui.IconEllipsisOutlineRegular;
       var Checkbox = api.ui.Checkbox;
       var Input = api.ui.Input;
+      // 导出走 GET /presets?export=1&id=…（同一个路由，靠 query 分流）。
+      var ROUTE_PRESETS = api.route.ROUTE_PRESETS;
       var presetModel = api.preset;
       var isNativePreset = presetModel.isNativePreset;
       var mergeEquivalentPresets = presetModel.mergeEquivalentPresets;
@@ -597,6 +599,13 @@ window.__ModuleLoader__.load({
             );
 
         var moreItems = [
+          { id: "__import", label: "导入预设（Markdown）", disabled: bus },
+          {
+            id: "__export",
+            label: "导出当前预设（Markdown）",
+            disabled: bus || !currentId || currentId === "__native",
+          },
+          { type: "separator", id: "__transfer-separator" },
           { id: "__reload", label: "重新读取", disabled: bus },
         ].concat(
           matchedHasOwnVariant && matched
@@ -742,6 +751,41 @@ window.__ModuleLoader__.load({
                         items: moreItems,
                         onSelect: function (id) {
                           setMenuTarget(null);
+                          if (id === "__import") {
+                            var input = document.createElement("input");
+                            input.type = "file";
+                            input.accept = ".md,text/markdown";
+                            input.onchange = function () {
+                              var file = input.files && input.files[0];
+                              if (!file) return;
+                              var reader = new FileReader();
+                              reader.onload = function () {
+                                if (props.previewImport) props.previewImport(String(reader.result || ""));
+                              };
+                              reader.onerror = function () {
+                                if (props.flash) props.flash("读取文件失败");
+                              };
+                              reader.readAsText(file);
+                            };
+                            input.click();
+                          }
+                          if (id === "__export" && currentId && currentId !== "__native") {
+                            fetch(ROUTE_PRESETS + "?export=1&id=" + encodeURIComponent(currentId))
+                              .then(function (res) {
+                                if (!res.ok) throw new Error("HTTP " + res.status);
+                                return res.blob();
+                              })
+                              .then(function (blob) {
+                                var a = document.createElement("a");
+                                a.href = URL.createObjectURL(blob);
+                                a.download = (currentName || "preset") + ".md";
+                                a.click();
+                                setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+                              })
+                              .catch(function (e) {
+                                if (props.flash) props.flash("导出失败：" + ((e && e.message) || String(e)));
+                              });
+                          }
                           if (id === "__reload") props.loadPresets();
                           if (id === "__drop-variant" && currentId && currentId !== "__native") {
                             props.doPreset({ action: "delete-variant", id: currentId });
@@ -793,11 +837,105 @@ window.__ModuleLoader__.load({
               : matchedHasOwnVariant
                 ? "正在编辑「" + agentNameOf(apRoster, editAp) + "」自己的那一份，只影响这个 Agent 预设。"
                 : "「" + agentNameOf(apRoster, editAp) + "」还没有单独配置，现在沿用通用；保存或拖动位置后会单独存一份。";
+        // 导入预览：先看清包里有什么、跟现有的撞不撞，再决定写不写。
+        // ⚠️ 文案是**纯文本 UI**，不能写 markdown 星号（会原样显示）。
+        var importPanel = props.importPreview
+          ? react.createElement(
+              "div",
+              {
+                key: "import",
+                "data-pm-import-preview": "1",
+                style: Object.assign({}, CARD_DETAILS, {
+                  marginBottom: "10px",
+                  border: "1px solid var(--dsw-alias-border-l2)",
+                }),
+              },
+              [
+                react.createElement(
+                  "strong",
+                  { key: "t" },
+                  "导入预览：" + props.importPreview.data.name,
+                ),
+                react.createElement(
+                  "div",
+                  { key: "s", style: STATUS_LINE },
+                  "包含 " +
+                    props.importPreview.data.prompts +
+                    " 条个人提示词、" +
+                    props.importPreview.data.rewrites +
+                    " 段系统改写" +
+                    (props.importPreview.data.variants
+                      ? "、" + props.importPreview.data.variants + " 个 Agent 预设变体"
+                      : "") +
+                    "。",
+                ),
+                props.importPreview.data.conflicts.name ||
+                props.importPreview.data.conflicts.prompts.length ||
+                props.importPreview.data.conflicts.sections.length
+                  ? react.createElement(
+                      "div",
+                      { key: "c", style: STATUS_LINE },
+                      "发现冲突：" +
+                        (props.importPreview.data.conflicts.name ? "预设重名；" : "") +
+                        props.importPreview.data.conflicts.prompts.length +
+                        " 条提示词正文不同；" +
+                        props.importPreview.data.conflicts.sections.length +
+                        " 段改写正文不同。导入会保留现有内容，冲突的另存一份。",
+                    )
+                  : react.createElement(
+                      "div",
+                      { key: "ok", style: STATUS_LINE },
+                      "没有发现冲突。导入后不会自动启用。",
+                    ),
+                react.createElement(
+                  "div",
+                  {
+                    key: "a",
+                    style: { display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "8px" },
+                  },
+                  [
+                    react.createElement(
+                      ActionButton,
+                      {
+                        key: "go",
+                        type: "button",
+                        variant: "primary",
+                        onClick: function () {
+                          if (props.commitImport) {
+                            props.commitImport(
+                              props.importPreview.markdown,
+                              props.importPreview.data.name,
+                              false,
+                            );
+                          }
+                        },
+                      },
+                      "导入",
+                    ),
+                    react.createElement(
+                      ActionButton,
+                      {
+                        key: "cancel",
+                        type: "button",
+                        variant: "outline",
+                        onClick: function () {
+                          if (props.setImportPreview) props.setImportPreview(null);
+                        },
+                      },
+                      "取消",
+                    ),
+                  ],
+                ),
+              ],
+            )
+          : null;
+
         var bodyNode = react.createElement(
           "div",
           { key: "body", style: CARD_DETAILS },
           props.presetsData
             ? [
+                importPanel,
                 apNoteText
                   ? react.createElement(
                       "div",

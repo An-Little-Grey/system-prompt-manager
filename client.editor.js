@@ -1173,6 +1173,75 @@ function presetById(d, id) {
         var sectionMessage = sectionMessageSt[0];
         var setSectionMessage = sectionMessageSt[1];
 
+        // ── 导入 Markdown 预设包：预览态 + 两步动作 ─────────────────────────
+        // 加在 hook 列表**末尾**（不动前面任何下标）。
+        var importSt = react.useState(null);
+        var importPreview = importSt[0];
+        var setImportPreview = importSt[1];
+
+        /** 第 1 步：把 Markdown 交给后端解析，拿回预览（包里有什么、撞不撞）。 */
+        var previewImport = react.useCallback(
+          function (markdown) {
+            return fetch(ROUTE_PRESETS, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ action: "import-preview", markdown: markdown }),
+            })
+              .then(function (res) {
+                return res.json().then(function (d) {
+                  if (!res.ok) throw new Error((d && d.error) || "HTTP " + res.status);
+                  return d;
+                });
+              })
+              .then(function (d) {
+                if (mountedRef.current) setImportPreview({ markdown: markdown, data: d.preview });
+                return d;
+              })
+              .catch(function (e) {
+                if (mountedRef.current) flash("导入失败：" + ((e && e.message) || String(e)));
+                return null;
+              });
+          },
+          [flash],
+        );
+
+        /** 第 2 步：确认后落盘（提示词库 + 预设 + 改写正文）。导入后不自动启用。 */
+        var commitImport = react.useCallback(
+          function (markdown, name, overwriteSections) {
+            return fetch(ROUTE_PRESETS, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                action: "import-commit",
+                markdown: markdown,
+                name: name,
+                overwriteSections: overwriteSections === true,
+              }),
+            })
+              .then(function (res) {
+                return res.json().then(function (d) {
+                  if (!res.ok) throw new Error((d && d.error) || "HTTP " + res.status);
+                  return d;
+                });
+              })
+              .then(function (d) {
+                if (mountedRef.current) {
+                  setImportPreview(null);
+                  flash("已导入预设「" + d.name + "」，未自动启用");
+                  loadPresets();
+                  load();
+                  loadSections();
+                }
+                return d;
+              })
+              .catch(function (e) {
+                if (mountedRef.current) flash("导入失败：" + ((e && e.message) || String(e)));
+                return null;
+              });
+          },
+          [flash, load, loadPresets, loadSections],
+        );
+
         var prompts = (list && list.prompts) || [];
 
         // 当前预设 × 当前 Agent 预设那一份的锚点表（给「系统提示词」列表排位置用）。
@@ -1289,6 +1358,10 @@ function presetById(d, id) {
                     MasterSwitch: props.MasterSwitch,
                     globalEnabled: enabledDraft,
                     onToggleGlobal: toggleEnabled,
+                    importPreview: importPreview,
+                    previewImport: previewImport,
+                    commitImport: commitImport,
+                    setImportPreview: setImportPreview,
                   })
                 : null,
             ),

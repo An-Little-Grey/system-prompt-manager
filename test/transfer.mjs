@@ -1,0 +1,375 @@
+// Markdown 预设包（导入 / 导出）自测。
+//
+// 用法：node test/transfer.mjs
+//
+// 覆盖：
+//   1. 导出 → 解析 round-trip（version 2：变体 + 锚点 + 改写正文都不丢）
+//   2. 能读上游 0.4.0 的 version 1 包（没有变体）
+//   3. 坏包一律拒绝：太大 / 不是本格式 / 未知版本 / 重复 id / 变体引用不存在的提示词
+//   4. 路由：import-preview 不落盘；import-commit 落盘且**不自动启用**
+//   5. 冲突：同 id 正文不同 → 另存 `<id>-imported`，原条目不动；
+//      改写正文不同 → 默认不覆盖，要求 overwriteSections 才覆盖
+//   6. 路由：导出只带「被勾选过」的改写正文；未知预设 404
+//
+// 全程用内存假库，不碰真实用户数据。
+
+import assert from "node:assert/strict";
+
+const PLUGIN = process.env.PM_PLUGIN_DIR
+  ? new URL(`file://${process.env.PM_PLUGIN_DIR.replace(/\/?$/, "/")}`)
+  : new URL("../", import.meta.url);
+
+const transfer = await import(new URL("scripts/lib/preset-transfer.mjs", PLUGIN));
+const presets = await import(new URL("scripts/lib/presets.mjs", PLUGIN));
+const selectionLib = await import(new URL("scripts/lib/prompt-selection.mjs", PLUGIN));
+const { handlePresets } = await import(new URL("scripts/lib/routes/presets.mjs", PLUGIN));
+
+let passed = 0;
+async function testAsync(name, fn) {
+  try {
+    await fn();
+    passed += 1;
+    console.log(`✓ ${name}`);
+  } catch (err) {
+    console.error(`✗ ${name}`);
+    console.error(err);
+    process.exitCode = 1;
+  }
+}
+
+const jsonOf = (body, status) => ({ status: status ?? 200, body });
+const PRESETS_PATH = "/api/system-prompt-manager/presets";
+
+function makeStore(initial) {
+  const state = {
+    global: { enabled: true, presetId: null },
+    assignments: {},
+    sectionOverrides: {},
+    sessionSectionOverrides: {},
+    presets: {},
+    hasLoaded: true,
+    ...initial,
+  };
+  return {
+    read: () => JSON.parse(JSON.stringify(state)),
+    write(patch) {
+      if (patch.presets) state.presets = JSON.parse(JSON.stringify(patch.presets));
+      if (patch.global) state.global = { ...state.global, ...patch.global };
+      if (patch.assignments) state.assignments = { ...patch.assignments };
+      if (patch.sectionOverrides) state.sectionOverrides = JSON.parse(JSON.stringify(patch.sectionOverrides));
+    },
+    state,
+  };
+}
+
+/** 内存版提示词库：raw / resolve / has / reload / save 都在这份 Map 上。 */
+function makeLibrary(entries = []) {
+  const map = new Map(entries.map((e) => [e.id, { mode: "append", description: "", ...e }]));
+  return {
+    map,
+    raw: () => [...map.values()].map(({ id, name, mode, description, after }) => ({ id, name, mode, description, after })),
+    resolve: (id) => map.get(id),
+    has: (id) => map.has(id),
+    reload: () => {},
+    save(input) {
+      map.set(input.id, {
+        id: input.id,
+        name: input.name || input.id,
+        description: input.description || "",
+        mode: input.mode === "none" ? "none" : "append",
+        text: input.text ?? "",
+        after: input.after,
+      });
+      return { ok: true, id: input.id };
+    },
+  };
+}
+
+function depsOf(store, library) {
+  return {
+    ctx: {},
+    PRESETS_PATH,
+    readState: store.read,
+    writeState: store.write,
+    syncInjector: () => {},
+    libraryOf: () => library,
+    storeOf: () => library,
+    diag: {},
+    jsonOf,
+    presetId: presets.presetId,
+    presetSignature: presets.presetSignature,
+    presetLabel: presets.presetLabel,
+    summarizePreset: presets.summarizePreset,
+    presetForSession: presets.presetForSession,
+    capturePreset: presets.capturePreset,
+    selectionFromSectionsInput: () => ({ listed: [], excluded: [], sections: {}, known: [] }),
+    normalizeSelection: selectionLib.normalizeSelection,
+    isEmptySelection: selectionLib.isEmptySelection,
+    variantOf: presets.variantOf,
+    hasVariant: presets.hasVariant,
+    setVariant: presets.setVariant,
+    removeVariant: presets.removeVariant,
+    isPresetEmpty: presets.isPresetEmpty,
+    fullPresetSignature: presets.fullPresetSignature,
+    listAgentPresets: async () => [],
+    agentPresetName: (id) => id,
+    getNotices: () => [],
+    serializePresetBundle: transfer.serializePresetBundle,
+    parsePresetBundle: transfer.parsePresetBundle,
+    dshVersion: () => "0.3.0-rc.4",
+  };
+}
+
+async function post(deps, payload) {
+  return handlePresets(
+    new Request(new URL(`http://x${PRESETS_PATH}`), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+    new URL(`http://x${PRESETS_PATH}`),
+    deps,
+  );
+}
+
+// ── 1. 纯模块：round-trip ─────────────────────────────────────────────────
+await testAsync("导出 → 解析：变体、锚点、改写正文、提示词正文全部保留", () => {
+  const preset = presets.setVariant(
+    presets.capturePreset({
+      name: "写代码",
+      note: "给后端用",
+      prompts: ["a"],
+      selection: { listed: ["tool:bash"], excluded: ["harness:identity"], sections: {}, known: [] },
+      anchors: { a: "harness:identity" },
+    }),
+    "standard",
+    {
+      prompts: ["b"],
+      selection: { listed: [], excluded: [], sections: {}, known: [] },
+      anchors: { b: "__start__" },
+    },
+  );
+  const prompts = [
+    { id: "a", name: "A", text: "AAA", after: "__end__" },
+    { id: "b", name: "B", text: "BBB", after: "tool:read" },
+  ];
+  const overrides = {
+    "tool:bash": { text: "改过的 bash", original: "原 bash", originalHash: "h1", savedAt: "2026-12-20T00:00:00Z" },
+    "tool:read": { text: "没被勾选", original: "x", originalHash: "h2", savedAt: "" },
+  };
+  const md = transfer.serializePresetBundle({ preset, prompts, sectionOverrides: overrides, dshVersion: "0.3.0-rc.4" });
+  const parsed = transfer.parsePresetBundle(md);
+
+  assert.equal(parsed.version, 2);
+  assert.equal(parsed.dshVersion, "0.3.0-rc.4");
+  assert.equal(parsed.preset.name, "写代码");
+  assert.equal(parsed.preset.note, "给后端用");
+  assert.deepEqual(parsed.preset.prompts.map((p) => p.id).sort(), ["a", "b"]);
+  assert.equal(parsed.preset.prompts.find((p) => p.id === "b").text, "BBB");
+  assert.equal(parsed.preset.prompts.find((p) => p.id === "b").after, "tool:read");
+  assert.deepEqual(parsed.preset.selection.listed, ["tool:bash"]);
+  assert.deepEqual(parsed.preset.selection.excluded, ["harness:identity"]);
+  assert.deepEqual(parsed.preset.anchors, { a: "harness:identity" });
+  assert.deepEqual(parsed.preset.genericPrompts, ["a"]);
+  assert.deepEqual(parsed.preset.byAgentPreset.standard.prompts, ["b"]);
+  assert.deepEqual(parsed.preset.byAgentPreset.standard.anchors, { b: "__start__" });
+  assert.equal(parsed.preset.sectionOverrides["tool:bash"].text, "改过的 bash");
+});
+
+await testAsync("解析：上游 0.4.0 的 version 1 包能读，且变体为空", () => {
+  const upstream = {
+    format: "dsh-prompt-preset",
+    version: 1,
+    dshVersion: null,
+    preset: {
+      name: "上游预设",
+      note: "",
+      selection: { listed: ["tool:bash"], excluded: [], sections: {}, known: [] },
+      prompts: [{ id: "a", name: "A", description: "", category: "other", mode: "append", order: 100, text: "AAA" }],
+      sectionOverrides: { "tool:bash": { action: "replace", text: "T", original: "O", originalHash: "h", savedAt: "" } },
+    },
+  };
+  const md = `# x\n\n\`\`\`json dsh-prompt-preset\n${JSON.stringify(upstream, null, 2)}\n\`\`\`\n`;
+  const parsed = transfer.parsePresetBundle(md);
+  assert.equal(parsed.version, 1);
+  assert.equal(parsed.preset.prompts.length, 1);
+  assert.deepEqual(parsed.preset.byAgentPreset, {});
+  assert.equal(parsed.preset.prompts[0].after, "__end__");
+});
+
+// ── 2. 纯模块：坏包拒绝 ───────────────────────────────────────────────────
+function mdOf(payload) {
+  return `\`\`\`json dsh-prompt-preset\n${JSON.stringify(payload)}\n\`\`\``;
+}
+const goodPreset = {
+  name: "P",
+  note: "",
+  selection: { listed: [], excluded: [], sections: {}, known: [] },
+  prompts: [{ id: "a", name: "A", mode: "append", text: "AAA" }],
+  sectionOverrides: {},
+};
+
+await testAsync("坏包：超过 1 MB 拒绝", () => {
+  const huge = "x".repeat(transfer.MAX_BYTES + 10);
+  assert.throws(() => transfer.parsePresetBundle(huge), /太大/);
+});
+
+await testAsync("坏包：不是预设文件 / 版本不认识", () => {
+  assert.throws(() => transfer.parsePresetBundle("# 随便一段 Markdown"), /不是 dsh 提示词预设文件/);
+  assert.throws(
+    () => transfer.parsePresetBundle(mdOf({ format: "dsh-prompt-preset", version: 99, preset: goodPreset })),
+    /不支持的预设格式版本/,
+  );
+  assert.throws(
+    () => transfer.parsePresetBundle(mdOf({ format: "other", version: 1, preset: goodPreset })),
+    /不支持的预设格式/,
+  );
+});
+
+await testAsync("坏包：提示词 id 重复 / 变体引用包里没有的提示词", () => {
+  const dup = { ...goodPreset, prompts: [goodPreset.prompts[0], goodPreset.prompts[0]] };
+  assert.throws(() => transfer.parsePresetBundle(mdOf({ format: "dsh-prompt-preset", version: 2, preset: dup })), /id 重复/);
+  const badVariant = { ...goodPreset, byAgentPreset: { standard: { prompts: ["zzz"] } } };
+  assert.throws(
+    () => transfer.parsePresetBundle(mdOf({ format: "dsh-prompt-preset", version: 2, preset: badVariant })),
+    /引用了包里没有的提示词/,
+  );
+});
+
+// ── 3. 路由：预览不落盘 ───────────────────────────────────────────────────
+const LIB = [
+  { id: "a", name: "A", text: "AAA" },
+  { id: "b", name: "B", text: "BBB" },
+];
+function bundleMarkdown() {
+  const preset = presets.setVariant(
+    presets.capturePreset({
+      name: "导入的预设",
+      prompts: ["a"],
+      selection: { listed: ["tool:bash"], excluded: [], sections: {}, known: [] },
+      anchors: { a: "tool:read" },
+    }),
+    "standard",
+    { prompts: ["b"], selection: { listed: [], excluded: [], sections: {}, known: [] }, anchors: { b: "__start__" } },
+  );
+  return transfer.serializePresetBundle({
+    preset,
+    prompts: [
+      { id: "a", name: "A", text: "AAA", after: "__end__" },
+      { id: "b", name: "B", text: "BBB", after: "__end__" },
+    ],
+    sectionOverrides: { "tool:bash": { text: "导入的改写", original: "原生", originalHash: "h", savedAt: "" } },
+  });
+}
+
+await testAsync("路由：import-preview 只返回预览，不写任何状态", async () => {
+  const store = makeStore({ presets: { p1: presets.capturePreset({ name: "现有" }) } });
+  const library = makeLibrary(LIB);
+  const deps = depsOf(store, library);
+  const before = JSON.stringify(store.state);
+  const res = await post(deps, { action: "import-preview", markdown: bundleMarkdown() });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.preview.name, "导入的预设");
+  assert.equal(res.body.preview.prompts, 2);
+  assert.equal(res.body.preview.rewrites, 1);
+  assert.equal(res.body.preview.variants, 1);
+  assert.equal(res.body.preview.conflicts.name, false);
+  assert.equal(JSON.stringify(store.state), before, "预览不能改状态");
+});
+
+await testAsync("路由：import-commit 写入库 + 预设（含变体与锚点），且不自动启用", async () => {
+  const store = makeStore({ presets: { p1: presets.capturePreset({ name: "现有" }) } });
+  const library = makeLibrary(LIB);
+  const deps = depsOf(store, library);
+  const res = await post(deps, { action: "import-commit", markdown: bundleMarkdown() });
+  assert.equal(res.status, 200);
+  const id = res.body.id;
+  assert.ok(store.state.presets[id], "预设必须写进状态");
+  assert.equal(store.state.presets[id].name, "导入的预设");
+  assert.deepEqual(store.state.presets[id].prompts, ["a"]);
+  assert.deepEqual(store.state.presets[id].anchors, { a: "tool:read" });
+  assert.deepEqual(store.state.presets[id].byAgentPreset.standard.prompts, ["b"]);
+  assert.deepEqual(store.state.presets[id].byAgentPreset.standard.anchors, { b: "__start__" });
+  assert.equal(store.state.sectionOverrides["tool:bash"].text, "导入的改写");
+  assert.equal(store.state.global.presetId, null, "导入不能自动启用");
+});
+
+// ── 4. 路由：冲突处理 ─────────────────────────────────────────────────────
+await testAsync("冲突：同 id 正文不同 → 另存 <id>-imported，原条目不动", async () => {
+  const store = makeStore({});
+  const library = makeLibrary([{ id: "a", name: "旧 A", text: "原来的正文" }]);
+  const deps = depsOf(store, library);
+  const preview = await post(deps, { action: "import-preview", markdown: bundleMarkdown() });
+  assert.equal(preview.body.preview.conflicts.prompts.length, 1);
+  assert.equal(preview.body.preview.conflicts.prompts[0].id, "a");
+
+  const res = await post(deps, { action: "import-commit", markdown: bundleMarkdown() });
+  assert.equal(res.status, 200);
+  assert.deepEqual(library.map.get("a").text, "原来的正文", "原条目不能被覆盖");
+  assert.ok(library.map.has("a-imported"), "冲突条目要另存一份");
+  assert.deepEqual(store.state.presets[res.body.id].prompts, ["a-imported"]);
+});
+
+await testAsync("冲突：改写正文不同 → 默认不覆盖，overwriteSections 才覆盖", async () => {
+  const lib = makeLibrary(LIB);
+  const store1 = makeStore({
+    sectionOverrides: { "tool:bash": { text: "本地已经改过", original: "o", originalHash: "h", savedAt: "" } },
+  });
+  const r1 = await post(depsOf(store1, lib), { action: "import-commit", markdown: bundleMarkdown() });
+  assert.equal(r1.status, 200);
+  assert.equal(store1.state.sectionOverrides["tool:bash"].text, "本地已经改过", "默认保留本地正文");
+
+  const store2 = makeStore({
+    sectionOverrides: { "tool:bash": { text: "本地已经改过", original: "o", originalHash: "h", savedAt: "" } },
+  });
+  const r2 = await post(depsOf(store2, makeLibrary(LIB)), {
+    action: "import-commit",
+    markdown: bundleMarkdown(),
+    overwriteSections: true,
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(store2.state.sectionOverrides["tool:bash"].text, "导入的改写");
+});
+
+// ── 5. 路由：导出 ─────────────────────────────────────────────────────────
+await testAsync("导出：带出被勾选过的改写正文，未被任何一层勾选的不带", async () => {
+  const preset = presets.capturePreset({
+    name: "要导出的",
+    prompts: ["a"],
+    selection: { listed: ["tool:bash"], excluded: [], sections: {}, known: [] },
+  });
+  const store = makeStore({
+    presets: { p1: preset },
+    sectionOverrides: {
+      "tool:bash": { text: "带出去", original: "o", originalHash: "h", savedAt: "" },
+      "tool:read": { text: "不该带", original: "o", originalHash: "h", savedAt: "" },
+    },
+  });
+  const deps = depsOf(store, makeLibrary(LIB));
+  const url = new URL(`http://x${PRESETS_PATH}?export=1&id=p1`);
+  const res = await handlePresets(new Request(url), url, deps);
+  assert.equal(res.status, 200);
+  const md = await res.text();
+  assert.match(md, /```json dsh-prompt-preset/);
+  const parsed = transfer.parsePresetBundle(md);
+  assert.deepEqual(Object.keys(parsed.preset.sectionOverrides), ["tool:bash"]);
+  assert.equal(parsed.preset.prompts[0].id, "a");
+});
+
+await testAsync("导出：未知预设 404", async () => {
+  const deps = depsOf(makeStore({}), makeLibrary(LIB));
+  const url = new URL(`http://x${PRESETS_PATH}?export=1&id=nope`);
+  const res = await handlePresets(new Request(url), url, deps);
+  assert.equal(res.status, 404);
+  assert.match(res.body.error, /没有这条预设/);
+});
+
+// ── 6. 路由：坏包走 400 而不是 500 ────────────────────────────────────────
+await testAsync("路由：坏包返回 400 和可读原因", async () => {
+  const deps = depsOf(makeStore({}), makeLibrary(LIB));
+  const res = await post(deps, { action: "import-preview", markdown: "随便一段话" });
+  assert.equal(res.status, 400);
+  assert.match(res.body.error, /不是 dsh 提示词预设文件/);
+});
+
+console.log(`\n${passed} 项通过`);

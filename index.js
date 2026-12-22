@@ -60,6 +60,7 @@ import {
   cleanupStaleTmp,
 } from "./scripts/lib/heartbeat.mjs";
 import { handlePresets } from "./scripts/lib/routes/presets.mjs";
+import { serializePresetBundle, parsePresetBundle } from "./scripts/lib/preset-transfer.mjs";
 import { handleSections } from "./scripts/lib/routes/sections.mjs";
 import { handleState } from "./scripts/lib/routes/state.mjs";
 import { handleSessions } from "./scripts/lib/routes/sessions.mjs";
@@ -67,7 +68,7 @@ import { handleLibrary } from "./scripts/lib/routes/library.mjs";
 
 const PLUGIN_ID = "system-prompt-manager";
 const PLUGIN_NAME = "系统提示词管理";
-const PLUGIN_VERSION = "0.5.1";
+const PLUGIN_VERSION = "0.6.0";
 
 export const STATE_PATH = "/api/system-prompt-manager/state";
 export const ASSIGN_PATH = "/api/system-prompt-manager/assign";
@@ -1170,6 +1171,10 @@ function applyInner(ctx) {
           listAgentPresets: () => agentPresets.list(),
           agentPresetName: (id) => agentPresets.displayName(id),
           getNotices: () => dataNotices.slice(),
+          storeOf,
+          serializePresetBundle,
+          parsePresetBundle,
+          dshVersion: () => dshVersion(),
         });
         if (presetResponse) return presetResponse;
 

@@ -14,7 +14,7 @@
 `system-prompt-manager-<版本>.tgz`，然后：
 
 ```bash
-dsh plugin --profile web add ./system-prompt-manager-0.5.1.tgz
+dsh plugin --profile web add ./system-prompt-manager-<版本>.tgz
 ```
 
 ## 二、从 GitHub 源码安装

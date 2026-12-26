@@ -104,6 +104,18 @@ window.__ModuleLoader__.load({
         lineHeight: "18px",
       };
 
+      /**
+       * 设置页里的回车只用于换行，不再往页面级快捷键冒泡。
+       *
+       * 宿主和其它插件会在 window/document 上监听键盘；普通回车可能被它们
+       * 当成自己的动作（比如发送），导致正文输入框里回车不换行、反而触发
+       * 别的功能。Shift+Enter 不在它们的绑定里，所以之前只有它能换行。
+       * 这里只拦传播，不 preventDefault —— 换行仍由 textarea 原生完成。
+       */
+      function stopEnterPropagation(e) {
+        if (e.key === "Enter") e.stopPropagation();
+      }
+
       function sectionBadge(row) {
         if (row.status === "stale") return { text: "已失效", tone: "danger" };
         if (row.status === "pending") return { text: "已改写，未勾选", tone: "outline" };
@@ -336,6 +348,7 @@ window.__ModuleLoader__.load({
                   value: draft,
                   disabled: props.sectionsBusy,
                   spellCheck: false,
+                  onKeyDown: stopEnterPropagation,
                   "aria-label": editLabel,
                   onChange: function (e) {
                     var v = e.target.value;
@@ -812,6 +825,21 @@ window.__ModuleLoader__.load({
           return card;
         }
 
+        // 正在新建的那条（还没落盘）放在列表**最顶**：点完「新建提示词」
+        // 马上能看到并填写，不用滚到列表末尾。
+        var newPromptItem = null;
+        if (props.promptEdit && props.promptEdit.isNew && typeof props.renderPrompt === "function") {
+          newPromptItem = react.createElement(
+            "div",
+            { key: "pw:new", style: { marginBottom: "8px" } },
+            props.renderPrompt(
+              Object.assign({}, props.promptEdit, { position: 1e9 }),
+              { key: "prompt:new", busy: props.promptBusy === true },
+            ),
+          );
+        }
+        if (newPromptItem) items.push(newPromptItem);
+
         for (var li = 0; li < layout.length; li++) {
           (function (index) {
             var entry = layout[index];
@@ -845,20 +873,6 @@ window.__ModuleLoader__.load({
               );
             }
           })(li);
-        }
-
-        // 正在新建的那条（还没落盘）也显示在末尾，表单填完点保存。
-        if (props.promptEdit && props.promptEdit.isNew && typeof props.renderPrompt === "function") {
-          items.push(
-            react.createElement(
-              "div",
-              { key: "pw:new", style: { marginBottom: "8px" } },
-              props.renderPrompt(
-                Object.assign({}, props.promptEdit, { position: 1e9 }),
-                { key: "prompt:new", busy: props.promptBusy === true },
-              ),
-            ),
-          );
         }
 
         // 末尾投放区：拖到最下面 = 放到最后（线画在这里）

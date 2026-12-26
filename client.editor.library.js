@@ -153,6 +153,18 @@ window.__ModuleLoader__.load({
     };
   }
 
+  /**
+   * 设置页里的回车只用于换行 / 确认当前输入，不再往页面级快捷键冒泡。
+   *
+   * 宿主和其它插件会在 window/document 上监听键盘；普通回车被它们
+   * 当成自己的动作（比如发送），于是正文输入框里回车不换行、反而触发
+   * 别的功能。Shift+Enter 不在它们的绑定里，所以之前只有它能换行。
+   * 这里只拦传播，不 preventDefault —— 换行仍由 textarea 原生完成。
+   */
+  function stopEnterPropagation(e) {
+    if (e.key === "Enter") e.stopPropagation();
+  }
+
   function MenuSelect(props) {
     var openState = react.useState(false);
     var open = openState[0];
@@ -197,7 +209,7 @@ window.__ModuleLoader__.load({
   function renderForm(props) {
     if (!props.edit) return null;
     var idOk = /^[a-z0-9][a-z0-9._-]*$/i.test(props.edit.id || "");
-    return react.createElement("div", { style: FORM }, [
+    return react.createElement("div", { style: FORM, onKeyDown: stopEnterPropagation }, [
       react.createElement("div", { key: "r1", style: FORM_FIELD }, [
         react.createElement("span", { key: "l", style: FORM_LABEL }, "id"),
         react.createElement(Input, {
@@ -439,7 +451,11 @@ window.__ModuleLoader__.load({
       // 与原生 .card 对齐：.5px 描边 + settings-card-fill + radius-xl + overflow hidden
       "div",
       {
-        key: p.id,
+        // ⚠️ 新建时 id 会随输入变化。根节点 key 如果继续跟着 p.id 走，
+        //    每打一个字母 React 都会卸载/重建整张卡片，输入框随之失焦
+        //    （表现就是「每输入一个字母就得再点一下输入框」）。
+        //    新建草稿用固定 key，已保存的条目仍按 id 区分。
+        key: p.isNew ? "__pm-new-prompt__" : p.id,
         "data-pm-prompt-id": p.id,
         "data-pm-prompt-index": idx,
         draggable: false,

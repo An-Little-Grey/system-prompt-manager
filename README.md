@@ -97,7 +97,7 @@ dsh plugin --profile <profile> add github:An-Little-Grey/system-prompt-manager
 ## 开发
 
 ```bash
-npm test              # 45 项：20 项逻辑/路由 + 13 项「独立于旧插件」+ 12 项导入导出
+npm test              # 49 项：24 项逻辑/路由 + 13 项「独立于旧插件」+ 12 项导入导出
 npm run check:identity # 包名 / 客户端 chunk 注册 id / 路由 / 版本 四处对齐
 npm run bump:rev       # 改了 client.*.js 分块后跑一次，让浏览器重新拉分块
 ```

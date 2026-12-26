@@ -27,6 +27,32 @@
 
 ---
 
+## v0.6.1 — 修：未勾选的原生提示词被显示成「已改写」
+
+**症状**：在「提示词组合」的「系统提示词（原生 N 段）」里取消勾选一段，
+回到下面的「系统提示词」列表，这一段的徽章是绿色的 **「已改写」**，字数还写着「0 字」。
+
+**根因**：`viewOf` 把 `projectSelection` 的 `mode: "dropped"`（原生段被取消勾选 →
+不进提示词）和 `mode: "edited"`（真改写）**一起塞进 `applied`**，再用 `asRow(..., "apply")`
+统一给了 `status: "apply"` / `action: "replace"`。客户端 `sectionBadge` 于是按「已改写」
+兜底显示；连带 `show = row.text`（空串 → 0 字）、`changed` 为真（多出「删除改写」按钮 /
+改写切换）、`summary` 把 dropped 算进「改 N 段」、`sectionTagRows` 把它列进「改动提示词」。
+
+**修法**：
+
+- `/sections` 的 `viewOf` 新增 `excluded` 组（`status: "excluded"`、`action: null`），
+  `applied` 只留 `edited`；`counts.excluded` / `summary`（如「改 1 段 · 未勾选 1 段」）对齐。
+- `client.editor.sections.js` 的 `sectionBadge` 认 `status === "excluded"` → 徽章 **「未勾选」**
+  （outline）；`groupKeys` 加 `excluded`（不然这行会从列表里消失）。
+- `client.editor.js` 的 `draftSectionView`（本地草稿视图）同上：excluded 不再进 `applied`。
+
+**顺带修的一个真 bug**：`projectSelection` 里 `if (ov) → pending` 排在 `excluded` 前面。
+`sel.sections` 是**全局共享的改写库**（每条预设都带着），所以只要某段在改写库里
+（别的预设改过），「取消勾选原生段」就会被 pending 吞掉：界面显示「已改写，未勾选」，
+原生正文也照旧生效。现在顺序是 `ov && listed`（勾了改写副本，优先）→ `excluded` → `pending` → `native`。
+
+（回归：`test/run.mjs` 加 3 条投影断言 + 2 条 /sections 路由断言；共 49 项。）
+
 ## v0.6.0 — 合入上游 0.4.0 的 Markdown 预设导入导出；更正基点版本
 
 **背景**：本仓库的基点其实是上游 **v0.3.9**，不是之前文档里写的 v0.4.0（见下面「版本号撞车」）。

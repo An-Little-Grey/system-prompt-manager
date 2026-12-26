@@ -652,7 +652,7 @@ function presetById(d, id) {
 
         function findSectionRow(data, name) {
           if (!data || !name) return null;
-          var groups = [data.applied, data.pending, data.stale, data.untouched];
+          var groups = [data.applied, data.pending, data.excluded, data.stale, data.untouched];
           for (var gi = 0; gi < groups.length; gi++) {
             var group = Array.isArray(groups[gi]) ? groups[gi] : [];
             for (var ri = 0; ri < group.length; ri++) {
@@ -700,7 +700,7 @@ function presetById(d, id) {
           var row = findSectionRow(data, name);
           if (!row) return data;
           var next = Object.assign({}, data);
-          var groups = ["applied", "pending", "stale", "untouched"];
+          var groups = ["applied", "pending", "excluded", "stale", "untouched"];
           for (var gi = 0; gi < groups.length; gi++) {
             var key = groups[gi];
             next[key] = (Array.isArray(data[key]) ? data[key] : []).filter(function (item) {
@@ -725,8 +725,8 @@ function presetById(d, id) {
           } else if (excluded) {
             updated.text = "";
             updated.action = null;
-            updated.status = "apply";
-            next.applied.push(updated);
+            updated.status = "excluded";
+            next.excluded.push(updated);
           } else {
             updated.text = updated.original || "";
             updated.action = null;
@@ -737,11 +737,16 @@ function presetById(d, id) {
           next.counts = {
             applied: next.applied.length,
             drifted: next.drifted.length,
+            excluded: next.excluded.length,
             stale: next.stale.length,
             untouched: next.untouched.length,
-            total: next.applied.length + next.pending.length + next.stale.length + next.untouched.length,
+            total:
+              next.applied.length + next.pending.length + next.excluded.length + next.stale.length + next.untouched.length,
           };
-          next.summary = next.applied.length > 0 ? "改 " + next.applied.length + " 段" : "全部原生";
+          var summaryBits = [];
+          if (next.applied.length > 0) summaryBits.push("改 " + next.applied.length + " 段");
+          if (next.excluded.length > 0) summaryBits.push("未勾选 " + next.excluded.length + " 段");
+          next.summary = summaryBits.length > 0 ? summaryBits.join(" · ") : "全部原生";
           return next;
         }
 

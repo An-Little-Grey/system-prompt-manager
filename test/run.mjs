@@ -331,7 +331,7 @@ await testAsync("段落路由：按 agentPreset 读对应的段落集合", async
   assert.deepEqual(res.body.availableNative, ["deployment:persona-prefix"]);
 });
 
-await testAsync("段落路由：投影用该 Agent 预设变体的 tag（关掉的段生效）", async () => {
+await testAsync("段落路由：未勾选的原生段进 excluded 组，不再当成「已改写」的 applied", async () => {
   const p = presets.setVariant(presets.capturePreset({ name: "P" }), "chat", {
     selection: { listed: [], excluded: ["deployment:persona-prefix"], sections: {}, known: [] },
   });
@@ -340,8 +340,79 @@ await testAsync("段落路由：投影用该 Agent 预设变体的 tag（关掉�
   const url = new URL("http://x/api/prompt-easymanager/sections?agentPreset=chat");
   const res = await handleSections(new Request(url), url, deps);
   assert.equal(res.body.excludedSections.includes("deployment:persona-prefix"), true);
-  const applied = res.body.applied.map((r) => r.name);
-  assert.deepEqual(applied, ["deployment:persona-prefix"]);
+  assert.deepEqual(res.body.applied.map((r) => r.name), []);
+  assert.deepEqual(res.body.excluded.map((r) => r.name), ["deployment:persona-prefix"]);
+  const row = res.body.excluded[0];
+  assert.equal(row.status, "excluded");
+  assert.equal(row.action, null);
+  assert.equal(row.text, "");
+  assert.equal(res.body.counts.applied, 0);
+  assert.equal(res.body.counts.excluded, 1);
+  assert.equal(res.body.summary, "未勾选 1 段");
+});
+
+await testAsync("段落路由：已勾选的改写才是 applied（status apply / action replace）", async () => {
+  const p = presets.setVariant(presets.capturePreset({ name: "P" }), "standard", {
+    selection: { listed: ["tool:bash"], excluded: [], sections: {}, known: [] },
+  });
+  const store = makeStore({
+    presets: { P: p },
+    global: { enabled: true, presetId: "P" },
+    sectionOverrides: {
+      "tool:bash": { action: "replace", text: "BASH 改写", original: "BASH", originalHash: "h", savedAt: "" },
+    },
+  });
+  const deps = sectionDeps(store, []);
+  const url = new URL("http://x/api/prompt-easymanager/sections");
+  const res = await handleSections(new Request(url), url, deps);
+  assert.deepEqual(res.body.applied.map((r) => r.name), ["tool:bash"]);
+  assert.equal(res.body.applied[0].status, "apply");
+  assert.equal(res.body.applied[0].action, "replace");
+  assert.deepEqual(res.body.excluded, []);
+  assert.equal(res.body.summary, "改 1 段");
+});
+
+test("投影：原生段被取消勾选（excluded）→ dropped，哪怕改写库里也有它", () => {
+  const projected = selectionLib.projectSelection({
+    native: [{ name: "tool:bash", text: "BASH" }],
+    selection: {
+      listed: [],
+      excluded: ["tool:bash"],
+      sections: { "tool:bash": { text: "改写", original: "BASH" } },
+      known: [],
+    },
+  });
+  assert.equal(projected.plan[0].mode, "dropped");
+  assert.equal(projected.plan[0].text, "");
+  assert.equal(projected.counts.dropped, 1);
+  assert.equal(projected.counts.pending, 0);
+});
+
+test("投影：勾了改写副本就优先于 excluded（两个勾选独立）", () => {
+  const projected = selectionLib.projectSelection({
+    native: [{ name: "tool:bash", text: "BASH" }],
+    selection: {
+      listed: ["tool:bash"],
+      excluded: ["tool:bash"],
+      sections: { "tool:bash": { text: "改写", original: "BASH" } },
+      known: [],
+    },
+  });
+  assert.equal(projected.plan[0].mode, "edited");
+  assert.equal(projected.plan[0].text, "改写");
+});
+
+test("投影：有改写但没勾改写 tag（原生也没排除）→ pending，原生照旧", () => {
+  const projected = selectionLib.projectSelection({
+    native: [{ name: "tool:bash", text: "BASH" }],
+    selection: {
+      listed: [],
+      excluded: [],
+      sections: { "tool:bash": { text: "改写", original: "BASH" } },
+      known: [],
+    },
+  });
+  assert.equal(projected.plan[0].mode, "pending");
 });
 
 await testAsync("段落路由：disable 把 tag 写进该 Agent 预设的变体", async () => {

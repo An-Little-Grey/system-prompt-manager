@@ -1,6 +1,6 @@
 {
   "name": "system-prompt-manager",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "给 DeepSeek Harness 用的系统提示词管理器：把「个人提示词 + 系统提示词改动」存成预设，按 Agent 预设分别管理，并能改写、关闭、还原 DSH 的原生段落，还能看清模型实际收到的最终提示词。",
   "type": "module",
   "main": "./index.js",
@@ -86,7 +86,7 @@
   "dsh": {
     "id": "system-prompt-manager",
     "name": "系统提示词管理",
-    "version": "0.6.0",
+    "version": "0.6.1",
     "bundle": {
       "patch": "./cordis.patch.yml"
     },

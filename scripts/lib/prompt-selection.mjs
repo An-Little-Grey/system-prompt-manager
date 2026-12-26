@@ -262,17 +262,23 @@ export function projectSelection({ native, selection }) {
       continue;
     }
 
+    // 原生那份被取消勾选 → 这一段**不进提示词**。
+    // ⚠️ 必须先判它：`sections` 里带着共享改写库的全部正文，所以哪怕用户
+    //    没勾「改动提示词」的 tag，`ov` 也照样在。把 `ov` 的 pending 放前面
+    //    的话，excluded 会被 pending 吞掉 —— 界面上显示「已改写，未勾选」，
+    //    实际也还是把原生文本悄悄生效了。
+    //    （上面那条 `ov && listed` 已经处理了「勾了改写副本」的优先。）
+    if (excluded.has(s.name)) {
+      plan.push({ name: s.name, mode: "dropped", text: "", drifted: false });
+      dropped += 1;
+      continue;
+    }
+
     // Keep an unchecked rewrite visible to the editor while leaving native
     // text active for injection until the rewrite tag is selected and saved.
     if (ov) {
       plan.push({ name: s.name, mode: "pending", text: ov.text, drifted: false });
       pending += 1;
-      continue;
-    }
-
-    if (excluded.has(s.name)) {
-      plan.push({ name: s.name, mode: "dropped", text: "", drifted: false });
-      dropped += 1;
       continue;
     }
 

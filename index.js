@@ -68,7 +68,7 @@ import { handleLibrary } from "./scripts/lib/routes/library.mjs";
 
 const PLUGIN_ID = "system-prompt-manager";
 const PLUGIN_NAME = "系统提示词管理";
-const PLUGIN_VERSION = "0.6.0";
+const PLUGIN_VERSION = "0.6.1";
 
 export const STATE_PATH = "/api/system-prompt-manager/state";
 export const ASSIGN_PATH = "/api/system-prompt-manager/assign";

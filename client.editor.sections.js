@@ -108,6 +108,7 @@ window.__ModuleLoader__.load({
         if (row.status === "stale") return { text: "已失效", tone: "danger" };
         if (row.status === "pending") return { text: "已改写，未勾选", tone: "outline" };
         if (row.status === "untouched") return { text: "官方原文", tone: "quiet" };
+        if (row.status === "excluded") return { text: "未勾选", tone: "outline" };
         if (row.action === "disable") return { text: "未勾选", tone: "outline" };
         if (row.drifted && !row.driftAcknowledged) return { text: "官方已更新", tone: "warning" };
         return { text: "已改写", tone: "success" };
@@ -678,7 +679,7 @@ window.__ModuleLoader__.load({
         }
 
         var rowByName = {};
-        var groupKeys = ["applied", "pending", "stale", "untouched"];
+        var groupKeys = ["applied", "pending", "excluded", "stale", "untouched"];
         for (var gk = 0; gk < groupKeys.length; gk++) {
           var rowsOf = props.sections[groupKeys[gk]] || [];
           for (var rk = 0; rk < rowsOf.length; rk++) {

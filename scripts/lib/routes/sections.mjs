@@ -127,21 +127,26 @@ export async function handleSections(request, url, deps) {
       native: found.sections.map((s) => ({ name: s.name, text: s.text ?? "" })),
       selection: sel,
     });
-    const appliedRows = projected.plan
-      .filter((r) => r.mode === "edited" || r.mode === "dropped")
-      .map((r) => asRow(r, "apply"));
+    const appliedRows = projected.plan.filter((r) => r.mode === "edited").map((r) => asRow(r, "apply"));
     const pendingRows = projected.plan.filter((r) => r.mode === "pending").map((r) => asRow(r, "pending"));
+    // 「原生段没勾选」= 取消勾选 → 这一段不进提示词。它**不是改写**：
+    // 以前这里把 dropped 混进 applied，界面就把未勾选的原生段显示成「已改写」。
+    const excludedRows = projected.plan.filter((r) => r.mode === "dropped").map((r) => asRow(r, "excluded"));
     const untouchedRows = projected.plan.filter((r) => r.mode === "native").map((r) => asRow(r, "untouched"));
     const staleRows = (projected.stale ?? []).map((r) => asRow(r, "stale"));
+    const summaryBits = [];
+    if (appliedRows.length > 0) summaryBits.push(`改 ${appliedRows.length} 段`);
+    if (excludedRows.length > 0) summaryBits.push(`未勾选 ${excludedRows.length} 段`);
     return {
       outcome: "ok",
       agentPreset: agentPreset ?? null,
       agentPresetName: typeof agentPresetName === "function" && agentPreset ? agentPresetName(agentPreset) : "",
       sectionSource: found.source ?? "session",
       agentId: found.agentId ?? null,
-      summary: appliedRows.length > 0 ? `改 ${appliedRows.length} 段` : "全部原生",
+      summary: summaryBits.length > 0 ? summaryBits.join(" · ") : "全部原生",
       applied: appliedRows,
       pending: pendingRows,
+      excluded: excludedRows,
       drifted: appliedRows.filter((r) => r.drifted),
       stale: staleRows,
       untouched: untouchedRows,
@@ -157,6 +162,7 @@ export async function handleSections(request, url, deps) {
       counts: {
         applied: appliedRows.length,
         drifted: appliedRows.filter((r) => r.drifted).length,
+        excluded: excludedRows.length,
         stale: staleRows.length,
         untouched: untouchedRows.length,
         total: found.sections.length,
@@ -184,6 +190,7 @@ export async function handleSections(request, url, deps) {
         summary: pendingRows.length > 0 ? `已保存 ${pendingRows.length} 段改写` : "等待读取原生段落",
         applied: [],
         pending: pendingRows,
+        excluded: [],
         drifted: [],
         stale: [],
         untouched: [],
@@ -196,7 +203,7 @@ export async function handleSections(request, url, deps) {
         effectiveOverrides: {},
         effectivePresetId: foundPreset?.id ?? null,
         effectivePresetSignature: foundPreset?.preset ? presetSignature(foundPreset.preset) : null,
-        counts: { applied: 0, drifted: 0, stale: 0, untouched: 0, total: pendingRows.length },
+        counts: { applied: 0, drifted: 0, excluded: 0, stale: 0, untouched: 0, total: pendingRows.length },
         actions: OVERRIDE_ACTIONS,
       });
     }
@@ -344,6 +351,7 @@ export async function handleSections(request, url, deps) {
         summary: pendingRows.length > 0 ? `已保存 ${pendingRows.length} 段改写` : "等待读取原生段落",
         applied: [],
         pending: pendingRows,
+        excluded: [],
         drifted: [],
         stale: [],
         untouched: [],
@@ -351,7 +359,7 @@ export async function handleSections(request, url, deps) {
         excludedSections: [],
         emptySlots: [],
         globalOverrides: stateAfter.sectionOverrides ?? {},
-        counts: { applied: 0, drifted: 0, stale: 0, untouched: 0, total: pendingRows.length },
+        counts: { applied: 0, drifted: 0, excluded: 0, stale: 0, untouched: 0, total: pendingRows.length },
       });
     }
     const { foundPreset: foundPreset2, sel: selAfter, variant: variant2 } = activeSelection(agentPreset);

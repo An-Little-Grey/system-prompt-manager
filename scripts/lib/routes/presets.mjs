@@ -239,9 +239,18 @@ export async function handlePresets(request, url, deps) {
       const promptConflicts = [];
       for (const p of incoming.prompts) {
         if (!existingById.has(p.id)) continue;
-        const current = library.resolve(p.id)?.text ?? "";
-        if (current !== p.text) {
-          promptConflicts.push({ id: p.id, name: p.name, type: "prompt", reason: "正文不同" });
+        const current = library.resolve(p.id);
+        const sameOwner =
+          (typeof current?.agentPreset === "string" && current.agentPreset
+            ? current.agentPreset
+            : null) === (p.agentPreset || null);
+        if ((current?.text ?? "") !== p.text || !sameOwner) {
+          promptConflicts.push({
+            id: p.id,
+            name: p.name,
+            type: "prompt",
+            reason: sameOwner ? "正文不同" : "正文或作用域不同",
+          });
         }
       }
       const sectionConflicts = [];
@@ -276,7 +285,10 @@ export async function handlePresets(request, url, deps) {
       for (const p of incoming.prompts) {
         let id = p.id;
         // 同 id 且正文不同 → 另存一份，**不覆盖**用户现有的那条。
-        if (existingById.has(id) && (library.resolve(id)?.text ?? "") !== p.text) {
+        const existing = existingById.get(id);
+        const existingOwner = existing?.agentPreset ?? null;
+        const sameOwner = existingOwner === (p.agentPreset || null);
+        if (existingById.has(id) && ((library.resolve(id)?.text ?? "") !== p.text || !sameOwner)) {
           let n = 2;
           id = `${p.id}-imported`;
           while (taken.has(id)) id = `${p.id}-imported-${n++}`;
@@ -290,6 +302,7 @@ export async function handlePresets(request, url, deps) {
             mode: p.mode,
             text: p.text,
             after: p.after,
+            agentPreset: p.agentPreset || null,
           });
           if (!result?.ok) {
             diag.lastPresets = "import-save-prompt-failed";
@@ -361,6 +374,19 @@ export async function handlePresets(request, url, deps) {
         const prompts = Array.isArray(body.prompts) ? body.prompts : [];
         const unknown = prompts.filter((x) => typeof x !== "string" || !libraryOf(ctx).has(x));
         if (unknown.length > 0) return { error: `提示词库里没有：${unknown.join("、")}` };
+        const lib = libraryOf(ctx);
+        const wrongScope =
+          typeof lib.resolve === "function"
+            ? prompts.filter((id) => {
+                const one = lib.resolve(id);
+                return one && one.agentPreset && one.agentPreset !== targetAgentPreset;
+              })
+            : [];
+        if (wrongScope.length > 0) {
+          return {
+            error: `这些提示词只属于别的 Agent 预设，不能挂到当前预设：${wrongScope.join("、")}`,
+          };
+        }
         out.prompts = prompts;
       }
       if ("sections" in (body ?? {})) {

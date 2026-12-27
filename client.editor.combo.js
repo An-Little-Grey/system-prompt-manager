@@ -239,8 +239,10 @@ window.__ModuleLoader__.load({
               key: p.id,
               checked: on,
               disabled: props.presetsBusy,
-              label: p.name || p.id,
-              title: p.description || p.id,
+              label: (p.name || p.id) + (p.agentPreset ? "（专用）" : ""),
+              title: p.agentPreset
+                ? "仅用于当前 Agent 预设「" + p.agentPreset + "」"
+                : p.description || p.id,
               onChange: toggle,
             }));
           })(ordered[oi]);

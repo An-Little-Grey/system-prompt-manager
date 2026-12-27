@@ -206,6 +206,26 @@ export function removeVariant(preset, agentPresetId) {
   return next;
 }
 
+/**
+ * 把某个 Agent 预设变体里的提示词引用从 fromId 换成 toId。
+ *
+ * 用途：在某个 Agent 预设下编辑一条通用提示词时，服务端会复制出一条
+ * 「该预设专用」的条目；当前预设的清单必须跟着换过去，否则它仍然引用
+ * 原来那条共享条目。锚点也要一起搬。
+ */
+export function replacePromptInVariant(preset, agentPresetId, fromId, toId) {
+  if (!fromId || !toId || fromId === toId) return preset;
+  const variant = variantOf(preset, agentPresetId);
+  if (!variant.prompts.includes(fromId)) return preset;
+  const prompts = [...new Set(variant.prompts.map((id) => (id === fromId ? toId : id)))];
+  const anchors = { ...variant.anchors };
+  if (Object.prototype.hasOwnProperty.call(anchors, fromId)) {
+    anchors[toId] = anchors[fromId];
+    delete anchors[fromId];
+  }
+  return setVariant(preset, agentPresetId, { prompts, anchors });
+}
+
 /** 通用这份内容是不是空的。 */
 function isEmptyContent(content) {
   const sel = normalizeSelection(content?.selection);

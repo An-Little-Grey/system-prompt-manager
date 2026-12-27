@@ -56,6 +56,7 @@ function promptPayload(p) {
     description: clean(p.description),
     mode: p.mode === "none" ? "none" : "append",
     text: clean(p.text),
+    ...(typeof p.agentPreset === "string" && p.agentPreset ? { agentPreset: p.agentPreset } : {}),
     ...(typeof p.after === "string" && p.after ? { after: p.after } : {}),
   };
 }
@@ -162,12 +163,19 @@ function normalizeIncoming(p) {
     if (prompt.mode !== undefined && prompt.mode !== "none" && prompt.mode !== "append") {
       throw new Error(`个人提示词「${prompt.id}」的 mode 不认识：${JSON.stringify(prompt.mode)}`);
     }
+    if (prompt.agentPreset !== undefined && typeof prompt.agentPreset !== "string") {
+      throw new Error(`个人提示词「${prompt.id}」的 agentPreset 格式不正确`);
+    }
     return {
       id: prompt.id,
       name: clean(prompt.name, prompt.id),
       description: clean(prompt.description),
       mode: prompt.mode === "none" ? "none" : "append",
       text: prompt.text,
+      agentPreset:
+        typeof prompt.agentPreset === "string" && prompt.agentPreset.trim()
+          ? prompt.agentPreset.trim()
+          : null,
       after: clean(prompt.after) || "__end__",
     };
   });

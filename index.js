@@ -38,6 +38,7 @@ import {
   hasVariant,
   setVariant,
   removeVariant,
+  replacePromptInVariant,
   isPresetEmpty,
   fullPresetSignature,
   normalizeByAgentPreset,
@@ -68,7 +69,7 @@ import { handleLibrary } from "./scripts/lib/routes/library.mjs";
 
 const PLUGIN_ID = "system-prompt-manager";
 const PLUGIN_NAME = "系统提示词管理";
-const PLUGIN_VERSION = "0.6.2";
+const PLUGIN_VERSION = "0.7.0";
 
 export const STATE_PATH = "/api/system-prompt-manager/state";
 export const ASSIGN_PATH = "/api/system-prompt-manager/assign";
@@ -783,6 +784,18 @@ function syncInjector(ctx) {
   }
 }
 
+/** 把某条预设的某个 Agent 变体里的提示词引用从 fromId 换成 toId。 */
+function replacePresetPrompt({ presetId, agentPreset, fromId, toId }) {
+  if (typeof presetId !== "string" || !presetId || !fromId || !toId) return false;
+  const s = readState();
+  const preset = s.presets[presetId];
+  if (!preset) return false;
+  const next = replacePromptInVariant(preset, agentPreset, fromId, toId);
+  if (next === preset) return false;
+  writeState({ presets: { ...s.presets, [presetId]: next } });
+  return true;
+}
+
 const objectOutput = {
   schema: { type: "object", additionalProperties: true },
   render: (_args, value) => [{ type: "text", text: JSON.stringify(value) }],
@@ -871,6 +884,20 @@ function applyInner(ctx) {
     return { state, found, variant: variantOf(found.preset, agentPreset), agentPreset };
   }
 
+  /**
+   * 只保留「对当前 Agent 预设可见」的提示词 id：
+   *   无 agentPreset = 通用共享，所有预设都能用；
+   *   有 agentPreset = 专用，只在同名 Agent 预设下出现。
+   */
+  function promptsForAgentPreset(ids, agentPreset) {
+    return (Array.isArray(ids) ? ids : []).filter((id) => {
+      const p = library.resolve(id);
+      if (!p) return false;
+      if (!p.agentPreset) return true;
+      return typeof agentPreset === "string" && agentPreset && p.agentPreset === agentPreset;
+    });
+  }
+
   const injector = createSessionInjector({
     resolvePrompt: (id) => library.resolve(id),
     saveState: writeState,
@@ -878,19 +905,19 @@ function applyInner(ctx) {
     isEnabled: () => true,
     // 个人提示词：按「这个会话的 Agent 预设」取组合预设的对应变体。
     getPromptIds: (sessionId, agent) => {
-      const { variant } = variantOfSession(sessionId, agent);
-      return variant ? variant.prompts : [];
+      const { variant, agentPreset } = variantOfSession(sessionId, agent);
+      return variant ? promptsForAgentPreset(variant.prompts, agentPreset) : [];
     },
     // 段落改写：同上取变体的 tag 清单；改写正文仍是全局共享一份。
     getSectionOverrides: (sessionId, agent) => {
-      const { state, variant } = variantOfSession(sessionId, agent);
+      const { state, variant, agentPreset } = variantOfSession(sessionId, agent);
       if (!variant) return null;
       // prompts 一起带上 —— 个人提示词现在由装配瀑布按锚点插入，
       // 不再注册成带 order 的段落。
       return {
         ...variant.selection,
         sections: state.sectionOverrides,
-        prompts: variant.prompts,
+        prompts: promptsForAgentPreset(variant.prompts, agentPreset),
         anchors: variant.anchors ?? {},
       };
     },
@@ -1003,7 +1030,7 @@ function applyInner(ctx) {
       .map((row) => ({ name: row.name, text: typeof row.text === "string" ? row.text : "", mode: row.mode }));
 
     const anchors = variant && variant.anchors && typeof variant.anchors === "object" ? variant.anchors : {};
-    const prompts = (variant ? variant.prompts : [])
+    const prompts = promptsForAgentPreset(variant ? variant.prompts : [], ap)
       .map((id) => {
         const p = library.resolve(id);
         const override = typeof anchors[id] === "string" && anchors[id] ? anchors[id] : null;
@@ -1255,6 +1282,7 @@ function applyInner(ctx) {
           PROMPTS_DIR,
           injectorOf,
           prunePresets,
+          replacePresetPrompt,
           syncInjector,
           diag,
           jsonOf,

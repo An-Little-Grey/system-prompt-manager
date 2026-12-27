@@ -650,6 +650,22 @@ function presetById(d, id) {
           };
         }
 
+        /**
+         * 这条提示词在当前 Agent 预设下可不可见。
+         *   · 没有 agentPreset → 通用共享，所有预设都看得到；
+         *   · 有 agentPreset    → 只属于那个 Agent 预设，别的预设看不到。
+         */
+        function promptVisibleForAgent(prompt, agentPreset) {
+          if (!prompt) return false;
+          var owner = typeof prompt.agentPreset === "string" && prompt.agentPreset ? prompt.agentPreset : null;
+          if (!owner) return true;
+          return (
+            typeof agentPreset === "string" &&
+            agentPreset !== "" &&
+            owner === agentPreset
+          );
+        }
+
         function findSectionRow(data, name) {
           if (!data || !name) return null;
           var groups = [data.applied, data.pending, data.excluded, data.stale, data.untouched];
@@ -970,10 +986,30 @@ function presetById(d, id) {
         var send = react.useCallback(
           function (payload, okText) {
             setBusy(true);
+            var body = payload;
+            if (payload && payload.action === "upsert" && payload.prompt) {
+              var activePresetId =
+                presetsData && presetsData.global && typeof presetsData.global.presetId === "string"
+                  ? presetsData.global.presetId
+                  : null;
+              body = Object.assign({}, payload, {
+                // 当前在哪个 Agent 预设下编辑，就写到哪个作用域：
+                //   null = 通用共享；字符串 = 这个 Agent 预设专用。
+                prompt: Object.assign({}, payload.prompt, {
+                  agentPreset:
+                    typeof editAgentPreset === "string" && editAgentPreset ? editAgentPreset : null,
+                }),
+                // 如果服务端因为「跨作用域编辑」复制了一条专用条目，
+                // 让它顺手把当前预设变体里的引用换过去。
+                presetId: activePresetId,
+                agentPreset:
+                  typeof editAgentPreset === "string" && editAgentPreset ? editAgentPreset : null,
+              });
+            }
             fetch(ROUTE_EDIT, {
               method: "POST",
               headers: { "content-type": "application/json" },
-              body: JSON.stringify(payload),
+              body: JSON.stringify(body),
             })
               .then(function (res) {
                 return res.json().then(function (j) {
@@ -984,16 +1020,21 @@ function presetById(d, id) {
               .then(function (d) {
                 if (!mountedRef.current) return null;
                 setErr(null);
-                flash(okText);
+                flash(d && d.clonedFrom ? "已存为当前 Agent 预设的专用提示词" : okText);
                 setEdit(null);
                 // 这条预设里「用哪些提示词」也要跟着变：
-                //   新建 → 自动收进当前预设；删除 → 从清单里剔掉。
+                //   新建 → 自动收进当前预设；跨作用域编辑 → 用新副本替换旧引用；
+                //   删除 → 从清单里剔掉。
                 if (payload && payload.action === "upsert" && d && typeof d.id === "string") {
                   var newId = d.id;
+                  var clonedFrom = d.clonedFrom;
                   setPresetDraft(function (prev) {
                     var list = Array.isArray(prev) ? prev.slice() : [];
+                    if (clonedFrom) {
+                      list = list.map(function (x) { return x === clonedFrom ? newId : x; });
+                    }
                     if (list.indexOf(newId) < 0) list.push(newId);
-                    return list;
+                    return list.filter(function (x, i) { return list.indexOf(x) === i; });
                   });
                 }
                 if (payload && payload.action === "delete" && typeof payload.id === "string") {
@@ -1006,6 +1047,13 @@ function presetById(d, id) {
                 //    而服务端那份曾经**不带正文**，于是「保存后所有提示词显示为空」。
                 //    服务端已经修成带正文了，这里仍然重读一次 —— 两份数据保持同源。
                 load();
+                // 跨作用域编辑时服务端会顺手改当前预设变体的提示词引用；
+                // 这里重新读一遍预设，并重建草稿，避免界面还拿着旧的 id。
+                if (d && d.clonedFrom) {
+                  Promise.resolve(loadPresets()).then(function () {
+                    if (mountedRef.current) setPresetEpoch(function (n) { return n + 1; });
+                  });
+                }
                 return d || null;
               })
               .catch(function (e) {
@@ -1018,7 +1066,7 @@ function presetById(d, id) {
                 if (mountedRef.current) setBusy(false);
               });
           },
-          [flash, load],
+          [flash, load, loadPresets, editAgentPreset, presetsData],
         );
 
         /**
@@ -1074,8 +1122,11 @@ function presetById(d, id) {
             text: "",
             source: "none",
             after: "__end__",
+            // 在非通用 Agent 预设下新建 → 这条提示词只属于该预设。
+            agentPreset:
+              typeof editAgentPreset === "string" && editAgentPreset ? editAgentPreset : null,
           });
-        }, [prompts, setEdit]);
+        }, [prompts, setEdit, editAgentPreset]);
 
         /**
          * 把一条提示词挪到某个锚点之后，并写回目录顺序。
@@ -1152,6 +1203,16 @@ function presetById(d, id) {
           function (prompt, extra) {
             var C = props && props.PromptRow;
             if (!C) return null;
+            var scopeAgentPresetName = null;
+            if (editAgentPreset && presetsData && Array.isArray(presetsData.agentPresets)) {
+              for (var apIndex = 0; apIndex < presetsData.agentPresets.length; apIndex++) {
+                var apRow = presetsData.agentPresets[apIndex];
+                if (apRow && apRow.id === editAgentPreset) {
+                  scopeAgentPresetName = apRow.name || apRow.id;
+                  break;
+                }
+              }
+            }
             var merged = Object.assign(
               {
                 key: "prompt:" + prompt.id,
@@ -1164,13 +1225,16 @@ function presetById(d, id) {
                 busy: busy,
                 message: null,
                 send: send,
+                scopeAgentPreset:
+                  typeof editAgentPreset === "string" && editAgentPreset ? editAgentPreset : null,
+                scopeAgentPresetName: scopeAgentPresetName,
                 requestDelete: function (p) { setPromptDeleteTarget(p); },
               },
               extra || {},
             );
             return react.createElement(C, merged);
           },
-          [props, prompts, edit, openId, busy, send, setOpenId, setEdit],
+          [props, prompts, edit, openId, busy, send, setOpenId, setEdit, editAgentPreset, presetsData],
         );
 
         // 系统提示词反馈独立于个人提示词的错误/成功消息，避免把长错误塞进个人标题行。
@@ -1248,6 +1312,19 @@ function presetById(d, id) {
         );
 
         var prompts = (list && list.prompts) || [];
+        // 只把「通用 + 当前 Agent 预设专用」的提示词交给界面；
+        // 别的 Agent 预设的专用条目既不可见，也不该被误选。
+        var visiblePrompts = prompts.filter(function (p) {
+          return promptVisibleForAgent(p, editAgentPreset);
+        });
+        var visiblePromptDraft = (Array.isArray(presetDraft) ? presetDraft : []).filter(
+          function (id) {
+            for (var vi = 0; vi < visiblePrompts.length; vi++) {
+              if (visiblePrompts[vi] && visiblePrompts[vi].id === id) return true;
+            }
+            return false;
+          },
+        );
 
         // 当前预设 × 当前 Agent 预设那一份的锚点表（给「系统提示词」列表排位置用）。
         var activePresetRow =
@@ -1327,7 +1404,7 @@ function presetById(d, id) {
                 ? react.createElement(props.ComboBlock, {
                     presetsData: presetsData,
                     presetsBusy: presetsBusy,
-                    prompts: prompts,
+                    prompts: visiblePrompts,
                     renaming: renaming,
                     renameDraft: renameDraft,
                     setRenaming: setRenaming,
@@ -1346,7 +1423,7 @@ function presetById(d, id) {
                     // ⚠️ 勾选走**草稿**：勾的时候只改草稿（不发请求），点「保存」才写进预设。
                     //    原来那个 setActivePrompts 打的是**已退役的 /defaults**（回 410），
                     //    点一下只会弹「失败」，所以整个换掉了。
-                    presetDraft: presetDraft,
+                    presetDraft: visiblePromptDraft,
                     setPresetDraft: setPresetDraft,
                     saveDraft: saveDraft,
                     // ⚠️ 段落草稿 + 段落数据 —— 勾选区那组「系统提示词」tag 要用。
@@ -1402,10 +1479,10 @@ function presetById(d, id) {
                   onPreview: openPreview,
                   previewBusy: !!(preview && preview.busy),
                   // 个人提示词并进这张列表（v0.4.3）：卡片按锚点插在原生段之间。
-                  prompts: prompts,
-                  promptCount: Array.isArray(presetDraft) ? presetDraft.length : 0,
+                  prompts: visiblePrompts,
+                  promptCount: visiblePromptDraft.length,
                   // 只显示「这套预设里选中」的提示词（其余在组合卡片里勾选）。
-                  promptIds: Array.isArray(presetDraft) ? presetDraft : [],
+                  promptIds: visiblePromptDraft,
                   // 按 Agent 预设各记一份的插入位置（没记的用提示词目录里的 after）。
                   promptAnchors: activePromptAnchors,
                   promptEdit: edit,

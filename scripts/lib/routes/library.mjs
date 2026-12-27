@@ -14,6 +14,7 @@ export async function handleLibrary(request, url, deps) {
     PROMPTS_DIR,
     injectorOf,
     prunePresets,
+    replacePresetPrompt,
     syncInjector,
     diag,
     jsonOf,
@@ -35,6 +36,9 @@ function listItems(ctx) {
       id: entry?.id ?? null,
       name: resolved?.name ?? entry?.name ?? entry?.id ?? null,
       description: resolved?.description ?? entry?.description ?? "",
+      agentPreset:
+        resolved?.agentPreset ??
+        (typeof entry?.agentPreset === "string" && entry.agentPreset ? entry.agentPreset : null),
       category: resolved?.category ?? "other",
       mode: resolved?.mode ?? entry?.mode ?? "append",
       order: resolved?.order ?? entry?.order ?? 100,
@@ -101,6 +105,23 @@ if (path === EDIT_PATH && request.method === "POST") {
     return jsonOf(result, 400);
   }
 
+  // 在某个 Agent 预设下编辑通用/别人的提示词时，store 会复制出一条专用条目。
+  // 当前预设的清单要立刻把引用换过去，否则界面看着改了、实际还挂着旧条目。
+  if (
+    typeof replacePresetPrompt === "function" &&
+    result.clonedFrom &&
+    typeof body?.presetId === "string" &&
+    body.presetId
+  ) {
+    replacePresetPrompt({
+      presetId: body.presetId,
+      agentPreset:
+        typeof body?.agentPreset === "string" && body.agentPreset ? body.agentPreset : null,
+      fromId: result.clonedFrom,
+      toId: result.id,
+    });
+  }
+
   libraryOf(ctx).reload();
   const pruned = {};
   {
@@ -119,5 +140,4 @@ if (path === EDIT_PATH && request.method === "POST") {
 
   return null;
 }
-
 

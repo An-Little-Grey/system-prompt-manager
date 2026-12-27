@@ -210,6 +210,15 @@ window.__ModuleLoader__.load({
     if (!props.edit) return null;
     var idOk = /^[a-z0-9][a-z0-9._-]*$/i.test(props.edit.id || "");
     return react.createElement("div", { style: FORM, onKeyDown: stopEnterPropagation }, [
+      props.scopeAgentPreset
+        ? react.createElement(
+            "div",
+            { key: "scope", style: MUTED },
+            "保存后只用于当前 Agent 预设「" +
+              (props.scopeAgentPresetName || props.scopeAgentPreset) +
+              "」；其他预设看不到，也不会被改到。",
+          )
+        : null,
       react.createElement("div", { key: "r1", style: FORM_FIELD }, [
         react.createElement("span", { key: "l", style: FORM_LABEL }, "id"),
         react.createElement(Input, {
@@ -544,6 +553,13 @@ window.__ModuleLoader__.load({
           react.createElement("span", { key: "raw", style: RAW_NAME, title: p.id }, p.id),
           react.createElement("span", { key: "sp", style: { flex: "1 1 auto" } }),
           pillFor(p.mode),
+          p.agentPreset
+            ? react.createElement(
+                Tag,
+                { key: "own", tone: "outline", title: "仅用于 Agent 预设「" + p.agentPreset + "」" },
+                "专用",
+              )
+            : null,
           react.createElement("span", { key: "c", style: HEADING_COUNT }, fmtTokens(p.tokens)),
           react.createElement(
             "span",
@@ -608,6 +624,7 @@ window.__ModuleLoader__.load({
                             mode: p.mode || "append",
                             text: p.text || "",
                             source: p.source,
+                            agentPreset: p.agentPreset || null,
                           });
                         },
                       },

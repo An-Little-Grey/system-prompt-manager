@@ -270,6 +270,11 @@ function normalizeEntry(raw, index) {
       id,
       name: typeof raw.name === "string" && raw.name ? raw.name : id,
       description: typeof raw.description === "string" ? raw.description : "",
+      // 仅属于某个 Agent 预设的「专用提示词」；null = 通用共享。
+      agentPreset:
+        typeof raw.agentPreset === "string" && raw.agentPreset.trim()
+          ? raw.agentPreset.trim()
+          : null,
       category,
       mode,
       order: Number.isFinite(raw.order) ? raw.order : DEFAULT_ORDER,
@@ -363,8 +368,8 @@ export function createPromptLibrary({ catalogPath, baseDir }) {
     loadedAt: () => loadedAt,
     /** 全量条目（含正文），供 UI 列表使用 */
     list: () =>
-      [...prompts.values()].map(({ id, name, description, category, mode, order, text, position, after }) => ({
-        id, name, description, category, mode, order, position, after,
+      [...prompts.values()].map(({ id, name, description, agentPreset, category, mode, order, text, position, after }) => ({
+        id, name, description, agentPreset, category, mode, order, position, after,
         tokens: estimateTokens(text),
         chars: text.length,
       })),
@@ -389,6 +394,21 @@ export function createPromptLibrary({ catalogPath, baseDir }) {
 //      条目按原顺序保留，新条目追加在末尾。
 
 const ID_RE = /^[a-z0-9][a-z0-9._-]*$/i;
+
+/** Agent 预设 id → 可安全放进提示词 id 的后缀。 */
+function ownerSlug(owner) {
+  const value = String(owner ?? "").trim().replace(/[^a-z0-9._-]+/gi, "-").replace(/^-+|-+$/g, "");
+  return value || "generic";
+}
+
+/** 在现有目录里挑一个不撞的提示词 id。 */
+function uniquePromptId(base, entries) {
+  const used = new Set((Array.isArray(entries) ? entries : []).map((entry) => entry && entry.id));
+  let id = base;
+  let n = 2;
+  while (used.has(id)) id = `${base}-${n++}`;
+  return id;
+}
 
 /** 读原始 catalog.json（不做校验），返回 { root, entries }。 */
 function readRawCatalogAt(catalogPath) {
@@ -452,31 +472,51 @@ export function createPromptStore({ catalogPath, baseDir }) {
 
       const { root, entries } = readRawCatalog();
       const idx = entries.findIndex((e) => e && e.id === id);
-      const created = idx < 0;
+      const prevEntry = idx >= 0 ? entries[idx] : null;
+      const prevOwner =
+        prevEntry && typeof prevEntry.agentPreset === "string" && prevEntry.agentPreset
+          ? prevEntry.agentPreset
+          : null;
+      const hasOwnerInput = Object.prototype.hasOwnProperty.call(input ?? {}, "agentPreset");
+      const requestedOwner = hasOwnerInput
+        ? typeof input?.agentPreset === "string" && input.agentPreset.trim()
+          ? input.agentPreset.trim()
+          : null
+        : prevOwner;
+
+      // 在 A 预设下编辑了一条 B 预设（或通用）的提示词时，不能原地改 ——
+      // 那会把 B 的正文也改掉。这里复制一条只属于 A 的条目，原条目不动。
+      const clonedFrom =
+        idx >= 0 && hasOwnerInput && requestedOwner !== prevOwner ? prevEntry.id : null;
+      const targetId = clonedFrom
+        ? uniquePromptId(`${id}--${ownerSlug(requestedOwner)}`, entries)
+        : id;
+      const created = idx < 0 || clonedFrom !== null;
+      const targetPrev = clonedFrom ? null : prevEntry;
 
       // none 模式没正文；其余一律落到文件。
       //
       // ⚠️ v0.4.1 起不再写 `category` / `order`：分类和插入位置都改成了
       //    「按列表顺序」（拖动排序），旧字段读的时候仍能兼容，但新写入不再产生。
       // v0.4.3：位置改成**锚点**（`after` = 插在哪个原生段之后）。
-      const prevEntry = idx >= 0 ? entries[idx] : null;
       let entry = {
-        id,
+        id: targetId,
         name,
         description,
         mode,
       };
+      if (requestedOwner) entry.agentPreset = requestedOwner;
       const after =
         typeof input?.after === "string" && input.after
           ? input.after
-          : prevEntry && typeof prevEntry.after === "string" && prevEntry.after
-            ? prevEntry.after
+          : targetPrev && typeof targetPrev.after === "string" && targetPrev.after
+            ? targetPrev.after
             : "__end__";
       entry.after = after;
       if (mode !== "none") {
         let fileAbs;
         try {
-          fileAbs = safeJoin(baseDir, `${id}.md`, "正文文件");
+          fileAbs = safeJoin(baseDir, `${targetId}.md`, "正文文件");
         } catch (err) {
           return { ok: false, error: err.message };
         }
@@ -485,10 +525,10 @@ export function createPromptStore({ catalogPath, baseDir }) {
         } catch (err) {
           return { ok: false, error: `写正文文件失败：${err?.message ?? String(err)}` };
         }
-        entry.file = `${id}.md`;
+        entry.file = `${targetId}.md`;
       } else {
         // 从有正文改成 none：把旧文件删掉，别留孤儿
-        const old = idx >= 0 ? entries[idx] : null;
+        const old = targetPrev;
         if (old && typeof old.file === "string" && old.file) {
           try {
             unlinkSync(safeJoin(baseDir, old.file, "旧正文文件"));
@@ -498,7 +538,8 @@ export function createPromptStore({ catalogPath, baseDir }) {
         }
       }
 
-      if (created) entries.push(entry);
+      if (clonedFrom) entries.splice(idx + 1, 0, entry);
+      else if (created) entries.push(entry);
       else entries[idx] = entry;
 
       root.prompts = entries;
@@ -508,7 +549,13 @@ export function createPromptStore({ catalogPath, baseDir }) {
       } catch (err) {
         return { ok: false, error: `写 catalog.json 失败：${err?.message ?? String(err)}` };
       }
-      return { ok: true, id, created };
+      return {
+        ok: true,
+        id: targetId,
+        created,
+        clonedFrom,
+        agentPreset: requestedOwner,
+      };
     },
 
     /**

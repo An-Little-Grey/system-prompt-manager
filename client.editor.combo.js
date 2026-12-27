@@ -453,6 +453,23 @@ window.__ModuleLoader__.load({
           typeof matched.byAgentPreset === "object" &&
           matched.byAgentPreset[editAp]
         );
+        // 「有自己的东西」不只是 byAgentPreset 有变体：非通用预设下单独
+        // 新建/修改过的提示词、或单独改过的原生段落，也算自己那一份 ——
+        // 即使勾选的提示词还沿用通用，也不能说它「还没有单独配置」。
+        var hasOwnDedicatedPrompt = false;
+        if (editAp && Array.isArray(props.prompts)) {
+          for (var hpi = 0; hpi < props.prompts.length; hpi++) {
+            if (props.prompts[hpi] && props.prompts[hpi].agentPreset === editAp) {
+              hasOwnDedicatedPrompt = true;
+              break;
+            }
+          }
+        }
+        var hasOwnScopedOverrides = !!(
+          props.sectionsData && props.sectionsData.scopeHasOwnOverrides === true
+        );
+        var showOwnPresetNote =
+          matchedHasOwnVariant || hasOwnDedicatedPrompt || hasOwnScopedOverrides;
 
         // ⚠️ 这里原来先算了一遍「已选 N 条 · 共 X tokens」给卡片头用。
         //    用户说那些数字不需要，头里就不显示了 —— 计算也跟着删掉，
@@ -836,7 +853,7 @@ window.__ModuleLoader__.load({
             ? "通用：没单独配置的 Agent 预设都用这一份。"
             : !matched
               ? "新建预设会先存成「通用」；勾好并保存后，再切到某个 Agent 预设单独调。"
-              : matchedHasOwnVariant
+              : showOwnPresetNote
                 ? "正在编辑「" + agentNameOf(apRoster, editAp) + "」自己的那一份，只影响这个 Agent 预设。"
                 : "「" + agentNameOf(apRoster, editAp) + "」还没有单独配置，现在沿用通用；保存或拖动位置后会单独存一份。";
         // 导入预览：先看清包里有什么、跟现有的撞不撞，再决定写不写。

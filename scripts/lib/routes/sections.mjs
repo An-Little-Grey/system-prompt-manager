@@ -98,6 +98,14 @@ export async function handleSections(request, url, deps) {
     return displayAgentPreset;
   }
 
+  /** 这个作用域有没有独立存过改写正文（通用作用域不算）。 */
+  function hasOwnScopeOverrides(state, scopeAgentPreset) {
+    const table = scopeAgentPreset
+      ? state?.sectionOverridesByAgentPreset?.[scopeAgentPreset]
+      : null;
+    return !!(table && typeof table === "object" && Object.keys(table).length > 0);
+  }
+
   /** 该 Agent 预设的原生段落；活着的会话优先，其次冷读预设 scope。 */
   async function nativeSections(agentPreset) {
     if (agentPreset && typeof readSectionsForPreset === "function") {
@@ -131,7 +139,7 @@ export async function handleSections(request, url, deps) {
     };
   }
 
-  function viewOf({ agentPreset, found, state, sel }) {
+  function viewOf({ agentPreset, scopeAgentPreset, found, state, sel }) {
     const liveTextOf = (name) => found.sections.find((s) => s.name === name)?.text ?? "";
     const indexOf = (name) => found.sections.findIndex((s) => s.name === name);
     const asRow = (row, status) => {
@@ -168,6 +176,7 @@ export async function handleSections(request, url, deps) {
     return {
       outcome: "ok",
       agentPreset: agentPreset ?? null,
+      scopeHasOwnOverrides: hasOwnScopeOverrides(state, scopeAgentPreset),
       agentPresetName: typeof agentPresetName === "function" && agentPreset ? agentPresetName(agentPreset) : "",
       sectionSource: found.source ?? "session",
       agentId: found.agentId ?? null,
@@ -215,6 +224,7 @@ export async function handleSections(request, url, deps) {
             : "当前没有打开的会话，暂时无法读取原生系统提示词。"),
         agentPreset: agentPreset ?? null,
         scopeAgentPreset: scopeAgentPreset ?? null,
+        scopeHasOwnOverrides: hasOwnScopeOverrides(state, scopeAgentPreset),
         agentPresetName: typeof agentPresetName === "function" && agentPreset ? agentPresetName(agentPreset) : "",
         agentId: (found && found.agentId) ?? null,
         summary: pendingRows.length > 0 ? `已保存 ${pendingRows.length} 段改写` : "等待读取原生段落",
@@ -238,7 +248,7 @@ export async function handleSections(request, url, deps) {
       });
     }
     diag.lastSections = found.outcome;
-    const view = viewOf({ agentPreset, found, state, sel });
+    const view = viewOf({ agentPreset, scopeAgentPreset, found, state, sel });
     view.scopeAgentPreset = scopeAgentPreset ?? null;
     view.effectivePresetId = foundPreset?.id ?? null;
     view.effectivePresetSignature = foundPreset?.preset ? presetSignature(foundPreset.preset) : null;
@@ -420,6 +430,7 @@ export async function handleSections(request, url, deps) {
         outcome: "stored-only",
         agentPreset: agentPreset ?? null,
         scopeAgentPreset: scopeAgentPreset ?? null,
+        scopeHasOwnOverrides: hasOwnScopeOverrides(stateAfter, scopeAgentPreset),
         error: (foundAfter && foundAfter.error) || "原生段落暂时读不到，已保存改写正文。",
         summary: pendingRows.length > 0 ? `已保存 ${pendingRows.length} 段改写` : "等待读取原生段落",
         applied: [],
@@ -440,7 +451,13 @@ export async function handleSections(request, url, deps) {
       agentPreset,
       scopeAgentPreset,
     );
-    const view = viewOf({ agentPreset, found: foundAfter, state: stateAfter, sel: selAfter });
+    const view = viewOf({
+      agentPreset,
+      scopeAgentPreset,
+      found: foundAfter,
+      state: stateAfter,
+      sel: selAfter,
+    });
     view.scopeAgentPreset = scopeAgentPreset ?? null;
     diag.lastSections = `${action}:ok`;
     return jsonOf({

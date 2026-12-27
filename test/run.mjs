@@ -492,6 +492,7 @@ await testAsync("段落路由：非通用面板的改写正文只写到该 Agent
     deps,
   );
   assert.equal(res.body.ok, true);
+  assert.equal(res.body.scopeHasOwnOverrides, true);
   assert.equal(store.state.sectionOverrides["tool:bash"].text, "通用改写");
   assert.equal(
     store.state.sectionOverridesByAgentPreset.chat["tool:bash"].text,
@@ -503,12 +504,14 @@ await testAsync("段落路由：非通用面板的改写正文只写到该 Agent
   const chat = await handleSections(new Request(chatUrl), chatUrl, deps);
   assert.deepEqual(chat.body.applied.map((r) => r.name), ["tool:bash"]);
   assert.equal(chat.body.applied[0].text, "chat 专用改写");
+  assert.equal(chat.body.scopeHasOwnOverrides, true);
 
   const standardUrl = new URL(
     "http://x/api/prompt-easymanager/sections?agentPreset=standard&scopeAgentPreset=standard",
   );
   const standard = await handleSections(new Request(standardUrl), standardUrl, deps);
   assert.equal(standard.body.applied[0].text, "通用改写", "standard 不能被 chat 的改写影响");
+  assert.equal(standard.body.scopeHasOwnOverrides, false);
 });
 
 await testAsync("段落路由：通用作用域写回通用表，不落进默认 Agent 预设", async () => {
@@ -568,6 +571,7 @@ await testAsync("段落路由：在非通用预设还原只清掉自己的改写
     deps,
   );
   assert.equal(restore.body.ok, true);
+  assert.equal(restore.body.scopeHasOwnOverrides, false);
   assert.equal(store.state.sectionOverrides["tool:bash"].text, "通用改写");
   assert.equal(store.state.sectionOverridesByAgentPreset.chat["tool:bash"], undefined);
   const chatUrl = new URL("http://x/api/prompt-easymanager/sections?agentPreset=chat&scopeAgentPreset=chat");

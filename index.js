@@ -22,6 +22,8 @@ import {
   planOverrides,
   summarizePlan,
   OVERRIDE_ACTIONS,
+  normalizeOverrideTables,
+  effectiveSectionOverrides,
 } from "./scripts/lib/section-overrides.mjs";
 import {
   presetId,
@@ -69,7 +71,7 @@ import { handleLibrary } from "./scripts/lib/routes/library.mjs";
 
 const PLUGIN_ID = "system-prompt-manager";
 const PLUGIN_NAME = "系统提示词管理";
-const PLUGIN_VERSION = "0.7.0";
+const PLUGIN_VERSION = "0.8.0";
 
 export const STATE_PATH = "/api/system-prompt-manager/state";
 export const ASSIGN_PATH = "/api/system-prompt-manager/assign";
@@ -392,6 +394,7 @@ const parsed = JSON.parse(readFileSync(stateFilePath(), "utf8"));
       global: { enabled: false, presetId: null },
       assignments: {},
       sectionOverrides: {},
+      sectionOverridesByAgentPreset: {},
       sessionSectionOverrides: {},
       presets: {},
       rewriteStorage: parsed?.rewriteStorage === "shared-v1" ? "shared-v1" : "legacy",
@@ -409,6 +412,14 @@ const parsed = JSON.parse(readFileSync(stateFilePath(), "utf8"));
     });
     if (parsed?.sectionOverrides && typeof parsed.sectionOverrides === "object") {
       out.sectionOverrides = normalizeOverrides(parsed.sectionOverrides);
+    }
+    if (
+      parsed?.sectionOverridesByAgentPreset &&
+      typeof parsed.sectionOverridesByAgentPreset === "object"
+    ) {
+      out.sectionOverridesByAgentPreset = normalizeOverrideTables(
+        parsed.sectionOverridesByAgentPreset,
+      );
     }
     // Rewrite bodies are shared data; presets retain only the selected tag names.
     // Prefer the active global preset when old preset-specific bodies conflict.
@@ -451,6 +462,7 @@ const parsed = JSON.parse(readFileSync(stateFilePath(), "utf8"));
     global: { enabled: false, presetId: null },
     assignments: {},
     sectionOverrides: {},
+    sectionOverridesByAgentPreset: {},
     sessionSectionOverrides: {},
     presets: {},
     hasLoaded: false,
@@ -720,7 +732,8 @@ function writeState(state) {
       id,
       normalizePreset({
         ...preset,
-        // 改写正文只存 state.sectionOverrides 一份；预设（含每个变体）只留 tag。
+        // 改写正文存 state.sectionOverrides / sectionOverridesByAgentPreset；
+        // 预设（含每个变体）只留 tag。
         selection: { ...(preset.selection ?? {}), sections: {} },
         byAgentPreset: Object.fromEntries(
           Object.entries(preset.byAgentPreset ?? {}).map(([key, value]) => [
@@ -748,6 +761,10 @@ function writeState(state) {
         state && "sectionOverrides" in state
           ? normalizeOverrides(state.sectionOverrides)
           : onDisk.sectionOverrides,
+      sectionOverridesByAgentPreset:
+        state && "sectionOverridesByAgentPreset" in state
+          ? normalizeOverrideTables(state.sectionOverridesByAgentPreset)
+          : onDisk.sectionOverridesByAgentPreset,
       sessionSectionOverrides: {},
       presets,
       rewriteStorage: "shared-v1",
@@ -908,7 +925,7 @@ function applyInner(ctx) {
       const { variant, agentPreset } = variantOfSession(sessionId, agent);
       return variant ? promptsForAgentPreset(variant.prompts, agentPreset) : [];
     },
-    // 段落改写：同上取变体的 tag 清单；改写正文仍是全局共享一份。
+    // 段落改写：同上取变体的 tag 清单；改写正文按 Agent 预设取（通用表兜底）。
     getSectionOverrides: (sessionId, agent) => {
       const { state, variant, agentPreset } = variantOfSession(sessionId, agent);
       if (!variant) return null;
@@ -916,7 +933,7 @@ function applyInner(ctx) {
       // 不再注册成带 order 的段落。
       return {
         ...variant.selection,
-        sections: state.sectionOverrides,
+        sections: effectiveSectionOverrides(state, agentPreset),
         prompts: promptsForAgentPreset(variant.prompts, agentPreset),
         anchors: variant.anchors ?? {},
       };
@@ -970,13 +987,20 @@ function applyInner(ctx) {
     const state = readState();
     const ap =
       typeof agentPresetId === "string" && agentPresetId ? agentPresetId : agentPresets.defaultId();
+    // 通用面板预览的是通用那份配置；原生段落仍按默认 Agent 预设取来展示。
+    const scopeAp =
+      draft && Object.prototype.hasOwnProperty.call(draft, "scopeAgentPreset")
+        ? typeof draft.scopeAgentPreset === "string" && draft.scopeAgentPreset
+          ? draft.scopeAgentPreset
+          : null
+        : ap;
     const found = presetForSession({
       sessionId: undefined,
       assignments: state.assignments,
       global: state.global,
       presets: state.presets,
     });
-    const saved = found && found.preset ? variantOf(found.preset, ap) : null;
+    const saved = found && found.preset ? variantOf(found.preset, scopeAp) : null;
     // 界面上的草稿优先（没保存的勾选也要能预览）。
     const variant = saved
       ? {
@@ -986,7 +1010,7 @@ function applyInner(ctx) {
         }
       : draft
         ? {
-            agentPreset: ap ?? null,
+            agentPreset: scopeAp ?? null,
             prompts: Array.isArray(draft.prompts) ? draft.prompts : [],
             selection: normalizeSelection(draft.selection ?? null),
             own: false,
@@ -1019,7 +1043,7 @@ function applyInner(ctx) {
     }
 
     const selection = variant
-      ? { ...variant.selection, sections: state.sectionOverrides ?? {} }
+      ? { ...variant.selection, sections: effectiveSectionOverrides(state, scopeAp) }
       : null;
     const projected = projectSelection({
       native: native.map((s) => ({ name: s.name, text: typeof s.text === "string" ? s.text : "" })),
@@ -1030,7 +1054,7 @@ function applyInner(ctx) {
       .map((row) => ({ name: row.name, text: typeof row.text === "string" ? row.text : "", mode: row.mode }));
 
     const anchors = variant && variant.anchors && typeof variant.anchors === "object" ? variant.anchors : {};
-    const prompts = promptsForAgentPreset(variant ? variant.prompts : [], ap)
+    const prompts = promptsForAgentPreset(variant ? variant.prompts : [], scopeAp)
       .map((id) => {
         const p = library.resolve(id);
         const override = typeof anchors[id] === "string" && anchors[id] ? anchors[id] : null;
@@ -1057,6 +1081,7 @@ function applyInner(ctx) {
       ok: true,
       outcome: "ok",
       agentPreset: ap ?? null,
+      scopeAgentPreset: scopeAp ?? null,
       agentPresetName: ap ? agentPresets.displayName(ap) : "",
       source,
       presetId: found?.id ?? null,

@@ -358,7 +358,12 @@ window.__ModuleLoader__.load({
           var requestId = ++sectionsRequestRef.current;
           var ap = typeof agentPresetOverride === "string" ? agentPresetOverride : editAgentPreset;
           var url = ROUTE_SECTIONS;
-          if (typeof ap === "string" && ap) url += "?agentPreset=" + encodeURIComponent(ap);
+          var query = [];
+          if (typeof ap === "string" && ap) query.push("agentPreset=" + encodeURIComponent(ap));
+          // 「通用」下原生段落按默认 Agent 预设展示，但改写正文/勾选清单
+          // 属于通用作用域；显式传空值，避免服务端把它当成默认 Agent 预设。
+          query.push("scopeAgentPreset=" + encodeURIComponent(typeof ap === "string" ? ap : ""));
+          url += "?" + query.join("&");
           return fetch(url, { method: "GET" })
             .then(function (res) {
               return res.json().then(function (d) {
@@ -774,8 +779,11 @@ function presetById(d, id) {
             setSectionsBusy(true);
             var body = { name: name, action: action };
             if (action === "replace") body.text = text;
-            // 段落 tag 按 Agent 预设分开存；改写正文仍然全局一份。
+            // 段落 tag / 改写正文都按 Agent 预设分开存；
+            // 通用作用域显式传 null，不能落进默认 Agent 预设。
             if (typeof editAgentPreset === "string" && editAgentPreset) body.agentPreset = editAgentPreset;
+            body.scopeAgentPreset =
+              typeof editAgentPreset === "string" && editAgentPreset ? editAgentPreset : null;
             var url = ROUTE_SECTIONS;
             return fetch(url, {
               method: "POST",
@@ -797,6 +805,10 @@ function presetById(d, id) {
                 if (!mountedRef.current) return null;
                 sectionsStateRef.current = d;
                 setSections(d);
+                var scopeLabel =
+                  typeof editAgentPreset === "string" && editAgentPreset
+                    ? "仅当前 Agent 预设"
+                    : "通用";
                 showSectionMessage(
                   (action === "replace"
                     ? "已保存改写正文；是否注入由预设中的改写 tag 决定"
@@ -808,7 +820,7 @@ function presetById(d, id) {
                       ? "已关掉"
                       : action === "restore"
                         ? "已还原成官方原文"
-                    : "知道了") + "：" + name + "（全局）",
+                    : "知道了") + "：" + name + "（" + scopeLabel + "）",
                 );
                 return true;
               })
@@ -940,6 +952,8 @@ function presetById(d, id) {
             headers: { "content-type": "application/json" },
             body: JSON.stringify({
               agentPreset: typeof editAgentPreset === "string" ? editAgentPreset : null,
+              scopeAgentPreset:
+                typeof editAgentPreset === "string" && editAgentPreset ? editAgentPreset : null,
               prompts: Array.isArray(presetDraft) ? presetDraft : undefined,
               selection: presetSelection || undefined,
             }),

@@ -25,6 +25,9 @@ if (path === PREVIEW_PATH && (request.method === "GET" || request.method === "PO
   // POST 时带上界面上的**草稿**（还没保存的勾选），预览才是「所见即所得」；
   // GET 只看盘上已保存的那一份。
   const agentPreset = url.searchParams.get("agentPreset") ?? undefined;
+  const queryScope = url.searchParams.has("scopeAgentPreset")
+    ? (url.searchParams.get("scopeAgentPreset") ?? "")
+    : undefined;
   if (typeof previewForAgentPreset !== "function") {
     diag.lastPreview = "preview-unavailable";
     return jsonOf({ ok: false, outcome: "preview-unavailable", error: "预览逻辑未注册" }, 500);
@@ -39,12 +42,25 @@ if (path === PREVIEW_PATH && (request.method === "GET" || request.method === "PO
           prompts: Array.isArray(body.prompts) ? body.prompts : undefined,
           selection: body.selection && typeof body.selection === "object" ? body.selection : undefined,
         };
+        if (Object.prototype.hasOwnProperty.call(body, "scopeAgentPreset")) {
+          draft.scopeAgentPreset =
+            typeof body.scopeAgentPreset === "string" && body.scopeAgentPreset
+              ? body.scopeAgentPreset
+              : null;
+        } else if (queryScope !== undefined) {
+          draft.scopeAgentPreset = queryScope || null;
+        }
       }
     } catch {
       draft = null;
     }
   }
-  const result = await previewForAgentPreset(draft && draft.agentPreset ? draft.agentPreset : agentPreset, draft);
+  const previewInput =
+    draft ?? (queryScope !== undefined ? { scopeAgentPreset: queryScope || null } : null);
+  const result = await previewForAgentPreset(
+    previewInput && previewInput.agentPreset ? previewInput.agentPreset : agentPreset,
+    previewInput,
+  );
   // 兼容旧字段：预览数据里带 outcome 就够了。
   diag.lastPreview = result.outcome ?? "unknown";
   return jsonOf(result);
@@ -157,5 +173,3 @@ if (path === ASSIGN_PATH && request.method === "POST") {
 
   return null;
 }
-
-

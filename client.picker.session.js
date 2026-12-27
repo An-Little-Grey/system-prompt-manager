@@ -352,7 +352,7 @@ function PromptPicker(props) {
   //
   // 现在分开算两件事，再合成一个说法：
   //    注入 = 你加了自己的提示词（按会话）
-  //    改写 = 你改了 dsh 原本的段落（**目前是全局的**，下一步改成按会话）
+  //    改写 = 你改了 dsh 原本的段落（按 Agent 预设分别生效）
   //    两个都算「你动了手」→ 已定制
   var overrides = (data && data.sectionOverrides) || {};
   var overrideNames = [];

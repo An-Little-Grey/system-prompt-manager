@@ -21,6 +21,7 @@ const PLUGIN = process.env.PM_PLUGIN_DIR
 const presets = await import(new URL("scripts/lib/presets.mjs", PLUGIN));
 const selectionLib = await import(new URL("scripts/lib/prompt-selection.mjs", PLUGIN));
 const slots = await import(new URL("scripts/lib/section-slots.mjs", PLUGIN));
+const overrideLib = await import(new URL("scripts/lib/section-overrides.mjs", PLUGIN));
 const { handlePresets } = await import(new URL("scripts/lib/routes/presets.mjs", PLUGIN));
 const { handleSections } = await import(new URL("scripts/lib/routes/sections.mjs", PLUGIN));
 const { handleLibrary } = await import(new URL("scripts/lib/routes/library.mjs", PLUGIN));
@@ -96,6 +97,7 @@ function makeStore(initial) {
     global: { enabled: true, presetId: null },
     assignments: {},
     sectionOverrides: {},
+    sectionOverridesByAgentPreset: {},
     sessionSectionOverrides: {},
     presets: {},
     hasLoaded: true,
@@ -108,6 +110,11 @@ function makeStore(initial) {
       if (patch.global) state.global = { ...state.global, ...patch.global };
       if (patch.assignments) state.assignments = { ...patch.assignments };
       if (patch.sectionOverrides) state.sectionOverrides = JSON.parse(JSON.stringify(patch.sectionOverrides));
+      if (patch.sectionOverridesByAgentPreset) {
+        state.sectionOverridesByAgentPreset = JSON.parse(
+          JSON.stringify(patch.sectionOverridesByAgentPreset),
+        );
+      }
     },
     state,
   };
@@ -276,12 +283,12 @@ const SECTIONS = {
   chat: [{ name: "deployment:persona-prefix", text: "CHAT" }],
 };
 
-function sectionDeps(store, calls) {
+function sectionDeps(store, calls, sectionsByAgent = SECTIONS) {
   return {
     SECTIONS_PATH: "/api/prompt-easymanager/sections",
     injector: {
       async listSections() {
-        return { outcome: "ok", sections: SECTIONS.standard.map((s, i) => ({ ...s, index: i })) };
+        return { outcome: "ok", sections: sectionsByAgent.standard.map((s, i) => ({ ...s, index: i })) };
       },
     },
     readState: store.read,
@@ -303,7 +310,7 @@ function sectionDeps(store, calls) {
     makeOverride: (x) => ({ action: "replace", ...x }),
     variantOf: presets.variantOf,
     async readSectionsForPreset(id) {
-      const sections = SECTIONS[id];
+      const sections = sectionsByAgent[id];
       if (!sections) return null;
       return { outcome: "ok", source: "preset-scope", sections: sections.map((s, i) => ({ ...s, index: i })), agentPreset: id };
     },
@@ -432,6 +439,185 @@ await testAsync("段落路由：disable 把 tag 写进该 Agent 预设的变体"
   assert.equal(res.body.ok, true);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].agentPreset, "standard");
+});
+
+const SECTIONS_BOTH = {
+  standard: [
+    { name: "harness:identity", text: "ID" },
+    { name: "tool:bash", text: "BASH" },
+  ],
+  chat: [
+    { name: "harness:identity", text: "ID" },
+    { name: "tool:bash", text: "BASH" },
+  ],
+};
+
+function sectionScopeStore() {
+  const listed = { listed: ["tool:bash"], excluded: [], sections: {}, known: [] };
+  let preset = presets.capturePreset({ name: "P", prompts: [], selection: listed });
+  preset = presets.setVariant(preset, "standard", { selection: listed });
+  preset = presets.setVariant(preset, "chat", { selection: listed });
+  return makeStore({
+    presets: { P: preset },
+    global: { enabled: true, presetId: "P" },
+    sectionOverrides: {
+      "tool:bash": {
+        action: "replace",
+        text: "通用改写",
+        original: "BASH",
+        originalHash: "h",
+        savedAt: "",
+      },
+    },
+  });
+}
+
+await testAsync("段落路由：非通用面板的改写正文只写到该 Agent 预设", async () => {
+  const store = sectionScopeStore();
+  const deps = sectionDeps(store, [], SECTIONS_BOTH);
+  const url = new URL("http://x/api/prompt-easymanager/sections");
+  const res = await handleSections(
+    new Request(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "tool:bash",
+        action: "replace",
+        text: "chat 专用改写",
+        agentPreset: "chat",
+        scopeAgentPreset: "chat",
+      }),
+    }),
+    url,
+    deps,
+  );
+  assert.equal(res.body.ok, true);
+  assert.equal(store.state.sectionOverrides["tool:bash"].text, "通用改写");
+  assert.equal(
+    store.state.sectionOverridesByAgentPreset.chat["tool:bash"].text,
+    "chat 专用改写",
+  );
+  assert.equal(store.state.sectionOverridesByAgentPreset.standard, undefined);
+
+  const chatUrl = new URL("http://x/api/prompt-easymanager/sections?agentPreset=chat&scopeAgentPreset=chat");
+  const chat = await handleSections(new Request(chatUrl), chatUrl, deps);
+  assert.deepEqual(chat.body.applied.map((r) => r.name), ["tool:bash"]);
+  assert.equal(chat.body.applied[0].text, "chat 专用改写");
+
+  const standardUrl = new URL(
+    "http://x/api/prompt-easymanager/sections?agentPreset=standard&scopeAgentPreset=standard",
+  );
+  const standard = await handleSections(new Request(standardUrl), standardUrl, deps);
+  assert.equal(standard.body.applied[0].text, "通用改写", "standard 不能被 chat 的改写影响");
+});
+
+await testAsync("段落路由：通用作用域写回通用表，不落进默认 Agent 预设", async () => {
+  const store = sectionScopeStore();
+  const deps = sectionDeps(store, [], SECTIONS_BOTH);
+  const url = new URL("http://x/api/prompt-easymanager/sections");
+  const res = await handleSections(
+    new Request(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "tool:bash",
+        action: "replace",
+        text: "通用新改写",
+        scopeAgentPreset: null,
+      }),
+    }),
+    url,
+    deps,
+  );
+  assert.equal(res.body.ok, true);
+  assert.equal(store.state.sectionOverrides["tool:bash"].text, "通用新改写");
+  assert.equal(store.state.sectionOverridesByAgentPreset.standard, undefined);
+});
+
+await testAsync("段落路由：在非通用预设还原只清掉自己的改写，通用仍保留", async () => {
+  const store = sectionScopeStore();
+  const deps = sectionDeps(store, [], SECTIONS_BOTH);
+  const url = new URL("http://x/api/prompt-easymanager/sections");
+  await handleSections(
+    new Request(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "tool:bash",
+        action: "replace",
+        text: "chat 专用改写",
+        agentPreset: "chat",
+        scopeAgentPreset: "chat",
+      }),
+    }),
+    url,
+    deps,
+  );
+  const restore = await handleSections(
+    new Request(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "tool:bash",
+        action: "restore",
+        agentPreset: "chat",
+        scopeAgentPreset: "chat",
+      }),
+    }),
+    url,
+    deps,
+  );
+  assert.equal(restore.body.ok, true);
+  assert.equal(store.state.sectionOverrides["tool:bash"].text, "通用改写");
+  assert.equal(store.state.sectionOverridesByAgentPreset.chat["tool:bash"], undefined);
+  const chatUrl = new URL("http://x/api/prompt-easymanager/sections?agentPreset=chat&scopeAgentPreset=chat");
+  const chat = await handleSections(new Request(chatUrl), chatUrl, deps);
+  assert.deepEqual(chat.body.applied.map((r) => r.name), [], "chat 已还原成原生");
+});
+
+test("段落作用域：没有独立表时沿用通用，独立空表不回退", () => {
+  const globalTable = {
+    "tool:bash": { action: "replace", text: "通用", original: "BASH", originalHash: "h", savedAt: "" },
+  };
+  const state = { sectionOverrides: globalTable, sectionOverridesByAgentPreset: {} };
+  assert.equal(
+    overrideLib.effectiveSectionOverrides(state, "chat")["tool:bash"].text,
+    "通用",
+    "没独立过的 Agent 预设先沿用通用",
+  );
+  state.sectionOverridesByAgentPreset.chat = {};
+  assert.deepEqual(
+    Object.keys(overrideLib.effectiveSectionOverrides(state, "chat")),
+    [],
+    "独立空表表示已经还原完，不能再回退到通用",
+  );
+});
+
+test("段落作用域：写入前准备独立表时复制通用，且保留空表", () => {
+  const state = {
+    sectionOverrides: {
+      "tool:bash": { action: "replace", text: "通用", original: "BASH", originalHash: "h", savedAt: "" },
+    },
+    sectionOverridesByAgentPreset: { chat: {} },
+  };
+  assert.equal(
+    overrideLib.writableSectionOverrides(state, "chat")["tool:bash"],
+    undefined,
+    "已有独立空表时不能再把通用表复制回来",
+  );
+  const copied = overrideLib.writableSectionOverrides(
+    { sectionOverrides: state.sectionOverrides, sectionOverridesByAgentPreset: {} },
+    "chat",
+  );
+  assert.equal(copied["tool:bash"].text, "通用", "第一次独立时先复制通用表");
+  const normalized = overrideLib.normalizeOverrideTables({
+    chat: {},
+    standard: { "tool:bash": { action: "replace", text: "x" } },
+    bad: "not-a-table",
+  });
+  assert.deepEqual(normalized.chat, {});
+  assert.equal(normalized.standard["tool:bash"].text, "x");
+  assert.equal(normalized.bad, undefined);
 });
 
 // ── 4. /edit 路由：保存后必须带正文 ────────────────────────────────────────
@@ -583,7 +769,12 @@ await testAsync("预览路由：GET/POST 都把 agentPreset 与草稿交给预�
     new Request(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ agentPreset: "standard", prompts: ["a"], selection: { listed: ["s"] } }),
+      body: JSON.stringify({
+        agentPreset: "standard",
+        scopeAgentPreset: "standard",
+        prompts: ["a"],
+        selection: { listed: ["s"] },
+      }),
     }),
     url,
     deps,
@@ -591,6 +782,7 @@ await testAsync("预览路由：GET/POST 都把 agentPreset 与草稿交给预�
   assert.equal(res2.body.ok, true);
   assert.equal(calls[1].ap, "standard");
   assert.deepEqual(calls[1].draft.prompts, ["a"]);
+  assert.equal(calls[1].draft.scopeAgentPreset, "standard");
 });
 
 // ── 7. 锚点合并：个人提示词插到原生段之间 ─────────────────────────────────

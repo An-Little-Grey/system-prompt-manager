@@ -68,6 +68,54 @@ export function normalizeOverrides(raw) {
 }
 
 /**
+ * 规范化「按 Agent 预设分开的改写正文表」。
+ *
+ * 空表也要保留：空表表示这个 Agent 预设已经独立过（例如把继承来的
+ * 改写全部还原了），不能当成「没配过」再回退到通用表。
+ */
+export function normalizeOverrideTables(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [agentPreset, table] of Object.entries(raw)) {
+    if (typeof agentPreset !== "string" || !agentPreset) continue;
+    if (!table || typeof table !== "object" || Array.isArray(table)) continue;
+    out[agentPreset] = normalizeOverrides(table);
+  }
+  return out;
+}
+
+/**
+ * 某个 Agent 预设当前实际生效的改写正文表。
+ *
+ * 有独立表（哪怕空表）就用独立表；没有才沿用通用表。
+ * 这就是非通用预设第一次编辑时的「复制通用 → 独立」语义。
+ */
+export function effectiveSectionOverrides(state, agentPreset) {
+  const ap = typeof agentPreset === "string" && agentPreset ? agentPreset : null;
+  const scoped = ap ? state?.sectionOverridesByAgentPreset?.[ap] : null;
+  if (scoped && typeof scoped === "object" && !Array.isArray(scoped)) {
+    return normalizeOverrides(scoped);
+  }
+  return normalizeOverrides(state?.sectionOverrides);
+}
+
+/**
+ * 准备一份可写的当前作用域正文表。
+ *
+ * 通用作用域直接写通用表；非通用作用域如果还没独立过，先复制通用表。
+ * 复制后即使只删一条，也会留下独立表，从而不会又落回通用的旧改写。
+ */
+export function writableSectionOverrides(state, agentPreset) {
+  const ap = typeof agentPreset === "string" && agentPreset ? agentPreset : null;
+  if (!ap) return normalizeOverrides(state?.sectionOverrides);
+  const scoped = state?.sectionOverridesByAgentPreset?.[ap];
+  if (scoped && typeof scoped === "object" && !Array.isArray(scoped)) {
+    return normalizeOverrides(scoped);
+  }
+  return normalizeOverrides(state?.sectionOverrides);
+}
+
+/**
  * 造一条新的覆盖记录。
  *
  * @param {object} args

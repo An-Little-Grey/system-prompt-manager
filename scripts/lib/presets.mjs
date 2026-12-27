@@ -73,7 +73,8 @@
 //   · 老数据（v0.3.x）本来就是顶层一份，读出来天然就是「通用」，不用迁移；
 //   · 老代码/老接口读 `preset.prompts` 也不会拿到 undefined。
 //
-// 改写正文仍然全局共享一份（`state.sectionOverrides`），按段名匹配；
+// 改写正文按 Agent 预设分别存（`state.sectionOverrides` 是通用表，
+// `state.sectionOverridesByAgentPreset` 是各预设的独立表），按段名匹配；
 // 变体里只存「哪些改写 tag 勾着」和「哪些原生段不要」。
 
 import { normalizeSelection } from "./prompt-selection.mjs";

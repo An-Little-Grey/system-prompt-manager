@@ -1,4 +1,6 @@
 // Global switch and state projections used by the settings UI.
+import { effectiveSectionOverrides } from "../section-overrides.mjs";
+
 export async function handleState(request, url, deps) {
   const {
     STATE_PATH,
@@ -79,7 +81,7 @@ if (path === STATE_PATH && request.method === "GET") {
       ),
       agentPresets: roster,
       notices: typeof getNotices === "function" ? getNotices() : [],
-      sectionOverrides: {},
+      sectionOverrides: effectiveSectionOverrides(st, askedAgentPreset),
       schemaVersion: 3,
       version: snap.version,
       prompts: items,
@@ -136,5 +138,4 @@ if (path === STATE_PATH && request.method === "GET") {
 
   return null;
 }
-
 

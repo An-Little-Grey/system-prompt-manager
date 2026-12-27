@@ -133,6 +133,10 @@ export function createSessionInjector({
   const seenAgentIds = [];
   /** 已挂上「段落覆盖」监听的 agent：agentId -> 卸载器 */
   const overrideHooks = new Map();
+  /** complete 段落的同名 scoped 遮蔽：agentId -> { fiber, dispose, name } */
+  const completeShadows = new Map();
+  /** 异步探测代次：切换预设时旧探测回来看到代次不符就丢弃 */
+  const completeEpochs = new Map();
 
   /**
    * 内部读取用的标记：带这个标记装配时，覆盖监听器**直接放行**，
@@ -165,6 +169,173 @@ export function createSessionInjector({
   //    旧前缀仍要认 —— 万一历史状态里留着带旧前缀的段落标记，不认就会把它
   //    当成原生段落显示到面板里。
   const SELF_PREFIX = ["system-prompt-manager:", "prompt-manager:"];
+
+  /**
+   * 合成 complete 段落的最终正文。
+   *
+   * 为什么需要它：DSH 的 SystemPrompt.assemble() 会在瀑布前拍下 complete
+   * 段落的副本，瀑布后强制用它替换 presentation.sections。所以对 complete
+   * 段落来说，瀑布里的改写/追加**完全不会生效**（chat 预设的
+   * `deployment:persona-prefix` 就是 complete: true）。
+   *
+   * 唯一的官方出口是「在更近的 scope 注册同名 section」——最近 scope 赢，
+   * 且同样可以带 complete: true。这样 DSH 拍下的就是我们的正文。由于
+   * complete 会独占整个系统提示词，个人提示词也一并合并进这一段的正文。
+   */
+  function completeTextFor(agentId, agent, name, originalText) {
+    let selection = null;
+    try {
+      selection = getSectionOverrides(agentId, agent);
+    } catch (err) {
+      log("读取 complete 段落配置失败：", err?.message ?? String(err));
+      return originalText;
+    }
+    if (!selection) return originalText;
+
+    let rows = [{ name, text: originalText }];
+    try {
+      const projected = projectSelection({
+        native: [{ name, text: originalText }],
+        selection,
+      });
+      const row = projected.plan.find((item) => item.name === name);
+      if (row) {
+        // pending = 有改写但本预设没勾选它 → 生效的仍是原生正文；
+        // stale 是改写库里别的段，complete 预设里不存在，直接忽略。
+        const text =
+          row.mode === "pending"
+            ? originalText
+            : row.mode === "dropped"
+              ? ""
+              : typeof row.text === "string"
+                ? row.text
+                : originalText;
+        rows = [{ name, text }];
+      }
+    } catch (err) {
+      log("投影 complete 段落失败（按原文继续）：", err?.message ?? String(err));
+      rows = [{ name, text: originalText }];
+    }
+
+    const promptIds = Array.isArray(selection.prompts) ? selection.prompts : [];
+    if (promptIds.length > 0 && typeof resolvePrompt === "function") {
+      try {
+        const anchors =
+          selection.anchors && typeof selection.anchors === "object" ? selection.anchors : {};
+        const entries = [];
+        for (const id of promptIds) {
+          const one = resolvePrompt(id);
+          if (one && typeof one.text === "string" && one.text) {
+            const override =
+              typeof anchors[id] === "string" && anchors[id] ? anchors[id] : null;
+            entries.push(override ? { ...one, after: override } : one);
+          }
+        }
+        entries.sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+        if (entries.length > 0) rows = mergePromptsIntoSections(rows, entries);
+      } catch (err) {
+        log("合并 complete 段落的个人提示词失败：", err?.message ?? String(err));
+      }
+    }
+
+    return rows
+      .map((row) => (typeof row.text === "string" ? row.text : ""))
+      .filter(Boolean)
+      .join("\n\n");
+  }
+
+  /** 立即撤掉某个 agent 的 complete 遮蔽（不影响瀑布监听器）。 */
+  function dropCompleteShadow(agentId) {
+    const entry = completeShadows.get(agentId);
+    if (!entry) return;
+    completeShadows.delete(agentId);
+    try {
+      if (typeof entry.dispose === "function") entry.dispose();
+    } catch {
+      /* 忽略 */
+    }
+    try {
+      if (typeof entry.fiber === "function") entry.fiber();
+      else if (entry.fiber && typeof entry.fiber.dispose === "function") entry.fiber.dispose();
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  /**
+   * 探测当前 agent 的原生装配：如果有 complete 段落，就在 agent scope 注册
+   * 同名同 order 的 complete section，用动态正文接管它。
+   *
+   * 预设切换后必须重新探测：旧预设的 complete 段可能在新预设里不存在，
+   * 留着它就会和另一个 complete 段并存（DSH 只允许一个，会直接抛错）。
+   */
+  function refreshCompleteShadow(agent, agentId) {
+    if (!agent || !agentId) return;
+    const epoch = (completeEpochs.get(agentId) ?? 0) + 1;
+    completeEpochs.set(agentId, epoch);
+    dropCompleteShadow(agentId);
+
+    const sp = agent.ctx?.systemPrompt;
+    if (!sp || typeof sp.assemble !== "function") return;
+    (async () => {
+      let assembly;
+      try {
+        assembly = await sp.assemble({ agent, scope: agent, [READ_ORIGINAL]: true });
+      } catch (err) {
+        log("探测 complete 段落失败：", err?.message ?? String(err));
+        return;
+      }
+      if (completeEpochs.get(agentId) !== epoch) return;
+      if (agents.get(agentId) !== agent) return;
+
+      const complete = (assembly?.sections ?? []).filter(
+        (s) => s && s.complete === true && typeof s.name === "string",
+      );
+      if (complete.length !== 1) return;
+      const sec = complete[0];
+      const originalText = typeof sec.text === "string" ? sec.text : "";
+      const order = Number.isFinite(sec.order) ? sec.order : 0;
+
+      let fiber = null;
+      let sectionDispose = null;
+      try {
+        fiber = agent.ctx.inject(["systemPrompt"], (scope) => {
+          if (!scope?.systemPrompt || typeof scope.systemPrompt.section !== "function") return;
+          sectionDispose = scope.systemPrompt.section({
+            name: sec.name,
+            order,
+            complete: true,
+            ...(typeof sec.interpolate === "boolean" ? { interpolate: sec.interpolate } : {}),
+            text: (context) => {
+              // 插件自己读原文时（面板/预览）返回真正原生的正文。
+              if (context && context[READ_ORIGINAL] === true) return originalText;
+              return completeTextFor(agentId, agent, sec.name, originalText);
+            },
+          });
+          return sectionDispose;
+        });
+      } catch (err) {
+        log("安装 complete 段落遮蔽失败：", err?.message ?? String(err));
+        return;
+      }
+
+      if (completeEpochs.get(agentId) !== epoch || agents.get(agentId) !== agent) {
+        try {
+          if (typeof sectionDispose === "function") sectionDispose();
+        } catch {
+          /* 忽略 */
+        }
+        try {
+          if (typeof fiber === "function") fiber();
+          else if (fiber && typeof fiber.dispose === "function") fiber.dispose();
+        } catch {
+          /* 忽略 */
+        }
+        return;
+      }
+      completeShadows.set(agentId, { fiber, dispose: sectionDispose, name: sec.name });
+    })();
+  }
 
   /**
    * 给一个 agent 挂上「原生系统提示词段落覆盖」。
@@ -287,6 +458,7 @@ export function createSessionInjector({
         /* 忽略 */
       }
     });
+    refreshCompleteShadow(agent, agentId);
   }
 
   function log(...args) {
@@ -728,12 +900,15 @@ export function createSessionInjector({
      */
     reattach(sessionId) {
       if (typeof sessionId !== "string" || !sessionId) return false;
+      let result = false;
       try {
-        return attach(sessionId);
+        result = attach(sessionId);
       } catch (err) {
         log("reattach 失败", err?.message);
-        return false;
       }
+      const agent = findAgent(sessionId);
+      if (agent) refreshCompleteShadow(agent, sessionIdOf(agent) ?? sessionId);
+      return result;
     },
 
     /**
@@ -763,6 +938,17 @@ export function createSessionInjector({
     handleAgentDisposed(agent) {
       const agentId = sessionIdOf(agent);
       if (!agentId) return;
+      completeEpochs.delete(agentId);
+      dropCompleteShadow(agentId);
+      const disposeHook = overrideHooks.get(agentId);
+      if (disposeHook) {
+        overrideHooks.delete(agentId);
+        try {
+          disposeHook();
+        } catch {
+          /* 忽略 */
+        }
+      }
       agents.delete(agentId);
       const k = sessionKey(agentId);
       for (const id of [...attached.keys()]) {
@@ -949,11 +1135,28 @@ export function createSessionInjector({
     },
     /** 卸载用：卸载所有已挂载荷。 */
     disposeAll() {
+      for (const agentId of [...completeShadows.keys()]) dropCompleteShadow(agentId);
+      completeEpochs.clear();
+      for (const [agentId, disposeHook] of [...overrideHooks.entries()]) {
+        overrideHooks.delete(agentId);
+        try {
+          disposeHook();
+        } catch {
+          /* 忽略 */
+        }
+      }
       for (const sessionId of [...attached.keys()]) detach(sessionId);
       agents.clear();
     },
 
     /** 测试/诊断用。 */
-    _internals: { explicit, agents, attached, attempts, getDefaults: () => defaults },
+    _internals: {
+      explicit,
+      agents,
+      attached,
+      attempts,
+      completeShadows,
+      getDefaults: () => defaults,
+    },
   };
 }

@@ -220,7 +220,23 @@ export async function previewSession({
 
   let conflict = null;
   const completeElsewhere = sections.filter((section) => section.complete === true);
-  if (completeElsewhere.length > 0 && mine.length === 0) {
+  // complete 段落会独占整个系统提示词。现在本插件会通过同名 scoped 段落
+  // 接管它，并把个人提示词合并进正文；只有「个人提示词确实没出现在
+  // complete 正文里」时仍算冲突（例如别的插件在瀑布后另加了 complete）。
+  const completeText = completeElsewhere
+    .map((section) => (typeof section.text === "string" ? section.text : ""))
+    .join("\n");
+  const promptTexts = myPrompts
+    .map((prompt) => (typeof prompt.text === "string" ? prompt.text : ""))
+    .filter(Boolean);
+  const promptsInsideComplete =
+    promptTexts.length > 0 && promptTexts.every((text) => completeText.includes(text));
+  if (
+    completeElsewhere.length > 0 &&
+    mine.length === 0 &&
+    myPrompts.length > 0 &&
+    !promptsInsideComplete
+  ) {
     conflict = {
       kind: "shadowed-by-complete",
       message:
@@ -267,4 +283,3 @@ export async function previewSession({
     conflict,
   };
 }
-

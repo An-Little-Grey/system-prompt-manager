@@ -27,6 +27,29 @@
 
 ---
 
+## v0.8.2 — 修：complete 段落（如 chat 预设的人设）改写不生效
+
+**症状**：在 chat 预设里改写原生段落 `deployment:persona-prefix`，保存成功，
+但会话里模型收到的仍是原始人设；挂在 chat 预设上的个人提示词也不生效。
+
+**原因**：chat 预设的 persona 配置了 `complete: true`。DSH 的
+`SystemPrompt.assemble()` 会在 `system-prompt/assemble` 瀑布前拍下 complete
+段落的副本，瀑布后强制恢复，所以本插件在瀑布里做的改写和追加全部被丢弃。
+
+**修法**：
+
+- 探测到 agent 的当前装配里有 complete 段落时，在 agent scope 注册同名同 order
+  的 `complete: true` scoped 段落来遮蔽它；正文用函数动态计算，按当前预设变体
+  做段落投影（改写 / 还原 / 排除 / pending）并把个人提示词合并进这一段的正文。
+- 预设切换时先同步撤掉旧遮蔽，再按新预设重新探测，避免旧 complete 段残留导致
+  「多个 complete 段落」报错。
+- 读原文接口（`READ_ORIGINAL`）下仍返回真正原生正文，设置页和预览不受遮蔽影响。
+- 会话预览的 complete 冲突提示收窄：本插件已把个人提示词合并进 complete 正文时
+  不再误报「被独占覆盖」。
+
+（回归：新增 `test/complete-shadow.mjs`，覆盖改写/合并/动态更新/预设切换/普通段落；
+测试总数 69 项。）
+
 ## v0.8.1 — 修：已有 Agent 预设专属改动时仍显示「还没有单独配置」
 
 **症状**：在某个非通用 Agent 预设里，已经单独改过原生段落（或建过专用提示词），

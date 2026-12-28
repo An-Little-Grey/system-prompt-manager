@@ -135,6 +135,8 @@ export function createSessionInjector({
   const overrideHooks = new Map();
   /** complete 段落的同名 scoped 遮蔽：agentId -> { fiber, dispose, name } */
   const completeShadows = new Map();
+  /** 最近一次 complete 段落探测：agentId -> Promise（agent/created 里等它装好再开跑） */
+  const completeProbes = new Map();
   /** 异步探测代次：切换预设时旧探测回来看到代次不符就丢弃 */
   const completeEpochs = new Map();
 
@@ -276,8 +278,8 @@ export function createSessionInjector({
     dropCompleteShadow(agentId);
 
     const sp = agent.ctx?.systemPrompt;
-    if (!sp || typeof sp.assemble !== "function") return;
-    (async () => {
+    if (!sp || typeof sp.assemble !== "function") return Promise.resolve();
+    const probe = (async () => {
       let assembly;
       try {
         assembly = await sp.assemble({ agent, scope: agent, [READ_ORIGINAL]: true });
@@ -335,6 +337,18 @@ export function createSessionInjector({
       }
       completeShadows.set(agentId, { fiber, dispose: sectionDispose, name: sec.name });
     })();
+    // ⚠️ 探测不能只「发出去就不管」：新会话创建后马上会做第一次装配，
+    //    如果同名的 complete 遮蔽还没装好，chat 预设的人设改写（和合并进去的
+    //    个人提示词）在第一次请求里会被 DSH 的 complete 快照覆盖掉。
+    //    把 Promise 暴露给 agent/created 监听器，让 DSH 等它装完再开跑。
+    const settled = probe.catch((err) => {
+      log("探测 complete 段落失败：", err?.message ?? String(err));
+    });
+    completeProbes.set(agentId, settled);
+    settled.finally(() => {
+      if (completeProbes.get(agentId) === settled) completeProbes.delete(agentId);
+    });
+    return settled;
   }
 
   /**
@@ -665,12 +679,16 @@ export function createSessionInjector({
     if (!seenAgentIds.includes(agentId)) seenAgentIds.push(agentId);
     hookSectionOverrides(agent, agentId);
 
-    // 该 agent 对应的会话：显式指定过就用显式的，否则用默认。
-    // 注意**默认也要挂** —— 否则「全局默认」就只是个摆设。
+    // 该 agent 对应的会话：显式指定过就用显式的，否则按当前 Agent 预设的变体，
+    // 有提示词就挂上。
+    //
+    // ⚠️ 不能再拿 `defaults.length > 0` 当门槛 —— defaults 只是通用层的提示词，
+    //    某个 Agent 预设单独配了专用提示词时，通用为空也该挂（虽然装配时
+    //    getSectionOverrides 还是会现取，但那样 stateOf/diag 会显示没挂上）。
     const e = explicitEntry(agentId);
     if (e) {
       attach(e.key);
-    } else if (defaults.length > 0) {
+    } else if (resolvedIds(agentId).length > 0) {
       // 给默认分配补一条显式记录吗？不 —— 保持"来自默认"这个事实可查，
       // 只是照常挂载。挂载读的就是 resolvedIds()。
       attach(agentId);
@@ -860,8 +878,21 @@ export function createSessionInjector({
       };
     },
 
+    /**
+     * `agent/created`：登记 agent。
+     *
+     * ⚠️ 返回值交给 DSH 的 serial 事件循环 await：有 complete 段落时
+     *    等探测和遮蔽安装完再开始驱动第一轮，避免新会话第一次装配
+     *    用回原生人设。
+     */
     handleAgentCreated(agent) {
-      register(agent);
+      const registered = register(agent);
+      const agentId = sessionIdOf(agent);
+      const pending = agentId ? completeProbes.get(agentId) : null;
+      if (pending && typeof pending.then === "function") {
+        return pending.then(() => registered, () => registered);
+      }
+      return registered;
     },
 
     /**

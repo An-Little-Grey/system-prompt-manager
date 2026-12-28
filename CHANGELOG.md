@@ -27,6 +27,34 @@
 
 ---
 
+## v0.9.3 — 修：会话开始时的预设按 Agent 预设取变体（首次装配与空通用层）
+
+**症状**：
+
+1. 新会话选 `chat` 这类带 complete 段落的 Agent 预设时，第一次请求里人设改写
+   （以及合并进去的个人提示词）可能没生效，下一次模型步骤才生效。
+2. 全局默认预设的「通用」层没有个人提示词、只在某个 Agent 预设变体里配了提示词时，
+   新会话实际能注入，但状态 / 诊断里显示没挂上（`attached: false`）。
+
+**原因**：
+
+- `agent/created` 里对 complete 段落的探测是异步的，监听器没把 Promise 交回给
+  DSH 等待。DSH 会在瀑布后强制恢复 complete 段落快照，第一次装配赶在遮蔽装好前
+  发生时就改不动了。
+- `register()` 拿通用层的 `defaults.length > 0` 决定要不要 attach；按 Agent 预设
+  的提示词是在装配时按变体现取的，通用为空时这条判断把挂载记账漏掉了。
+
+**修法**：
+
+- `refreshCompleteShadow()` 返回探测 Promise，`handleAgentCreated()` 把它返回给
+  DSH 的 serial `agent/created` 监听器 —— 等 complete 遮蔽装好再驱动第一轮。
+- 没有显式分配的新会话改为按当前 `resolvedIds()` 判断是否挂载；通用层为空、
+  Agent 预设变体有提示词时也会挂上。
+- 说明：新会话页（会话开始时）下拉框设置的是**全局预设**；真正用哪份内容，
+  注入时按新会话绑定的 Agent 预设取对应变体（`chat` / `standard` / …），
+  第一轮前切换 Agent 预设仍会重挂。
+- 回归：78 项测试全过（complete 段落/新会话测试 5 → 7 项）。
+
 ## v0.9.2 — 修：Markdown 导入导出在多 Agent 预设下丢改写正文
 
 **症状**：

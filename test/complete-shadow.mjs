@@ -368,4 +368,78 @@ await testAsync("普通段落：不注册 complete 遮蔽，瀑布改写照旧�
   assert.equal(out.sections[0].text, "BASH 改写");
 });
 
+await testAsync("新会话：agent/created 等 complete 遮蔽装好，第一次装配就用上改写", async () => {
+  const harness = makeHarness({
+    native: [
+      { name: "deployment:persona-prefix", order: 0, text: "原始人格", complete: true },
+    ],
+    selection: selectionFor("deployment:persona-prefix", "新会话改写人格", "原始人格"),
+  });
+  const injector = makeInjector(harness);
+  const ready = injector.handleAgentCreated(harness.agent);
+  assert.equal(typeof ready?.then, "function", "agent/created 要返回 Promise 让宿主等它");
+  await ready;
+  const out = await harness.agent.ctx.systemPrompt.assemble({
+    agent: harness.agent,
+    scope: harness.agent,
+  });
+  assert.equal(out.sections[0].text, "新会话改写人格", "不能等下一次装配才生效");
+});
+
+await testAsync("新会话按 Agent 预设取变体：chat / standard 各用各的，通用为空也算挂上", async () => {
+  const harness = makeHarness({
+    native: [{ name: "tool:bash", order: 1000, text: "BASH" }],
+    selection: null,
+    prompts: {
+      "chat-only": {
+        id: "chat-only",
+        name: "聊天专用",
+        text: "聊天专用提示词正文",
+        mode: "append",
+        position: 0,
+        after: "__end__",
+      },
+    },
+  });
+  harness.agent.session.header.agentPreset = "chat";
+  const variants = {
+    chat: selectionFor("tool:bash", "chat 改写", "BASH", {
+      prompts: ["chat-only"],
+      anchors: { "chat-only": "__end__" },
+    }),
+    standard: selectionFor("tool:bash", "standard 改写", "BASH"),
+  };
+  const injector = createSessionInjector({
+    resolvePrompt: (id) => harness.state.prompts[id],
+    getPromptIds: (_sessionId, agent) =>
+      variants[agent?.session?.header?.agentPreset]?.prompts ?? [],
+    getSectionOverrides: (_sessionId, agent) =>
+      variants[agent?.session?.header?.agentPreset] ?? null,
+  });
+  injector.restore({ assignments: {}, defaults: [] });
+  injector.handleAgentCreated(harness.agent);
+
+  assert.deepEqual(injector.stateOf("session-test").promptIds, ["chat-only"]);
+  assert.equal(
+    injector.stateOf("session-test").attached,
+    true,
+    "通用层为空、Agent 预设变体有提示词时也要算挂上",
+  );
+  let out = await harness.agent.ctx.systemPrompt.assemble({
+    agent: harness.agent,
+    scope: harness.agent,
+  });
+  assert.equal(out.sections.find((s) => s.name === "tool:bash").text, "chat 改写");
+  assert.ok(out.sections.some((s) => s.text === "聊天专用提示词正文"));
+
+  harness.agent.session.header.agentPreset = "standard";
+  injector.reattach("session-test");
+  out = await harness.agent.ctx.systemPrompt.assemble({
+    agent: harness.agent,
+    scope: harness.agent,
+  });
+  assert.equal(out.sections.find((s) => s.name === "tool:bash").text, "standard 改写");
+  assert.ok(!out.sections.some((s) => s.text === "聊天专用提示词正文"));
+});
+
 console.log(`\n${passed} 项通过${process.exitCode ? "（有失败）" : ""}`);

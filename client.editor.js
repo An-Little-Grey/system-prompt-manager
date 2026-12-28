@@ -1160,7 +1160,7 @@ function presetById(d, id) {
           [flash, load],
         );
 
-        /** 新建一条个人提示词（默认放末尾；之后可在列表里拖到任意位置）。 */
+        /** 新建一条个人提示词（默认放最前、在其他提示词前；之后可在列表里拖到任意位置）。 */
         var newPrompt = react.useCallback(function () {
           var taken = {};
           for (var i = 0; i < prompts.length; i++) taken[prompts[i].id] = true;
@@ -1175,7 +1175,7 @@ function presetById(d, id) {
             mode: "append",
             text: "",
             source: "none",
-            after: "__end__",
+            after: "__start__",
             // 在非通用 Agent 预设下新建 → 这条提示词只属于该预设。
             agentPreset:
               typeof editAgentPreset === "string" && editAgentPreset ? editAgentPreset : null,

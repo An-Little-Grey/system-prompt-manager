@@ -741,6 +741,48 @@ await testAsync("提示词库路由：reorder 动作会被转发到 store", asyn
   assert.deepEqual(calls, [["b", "a"]]);
 });
 
+await testAsync("新建提示词：默认插到目录最前且锚点为 __start__（编辑/导入不丢原位置）", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pm-newfront-"));
+  const catalog = path.join(dir, "catalog.json");
+  fs.writeFileSync(
+    catalog,
+    JSON.stringify({
+      version: 1,
+      prompts: [
+        { id: "a", name: "A", mode: "append", inline: "AAA", after: "tool:read" },
+        { id: "b", name: "B", mode: "append", inline: "BBB", after: "__end__" },
+      ],
+    }),
+  );
+  const libmod = await import(new URL("scripts/lib/prompt-library.mjs", PLUGIN));
+  const store = libmod.createPromptStore({ catalogPath: catalog, baseDir: dir });
+  const created = store.save({ id: "new-one", name: "New", mode: "append", text: "NEW" });
+  assert.equal(created.ok, true);
+  assert.equal(created.created, true);
+  let raw = JSON.parse(fs.readFileSync(catalog, "utf8"));
+  assert.deepEqual(raw.prompts.map((p) => p.id), ["new-one", "a", "b"]);
+  assert.equal(raw.prompts[0].after, "__start__");
+
+  // 编辑已有条目：顺序与锚点都不动
+  assert.equal(store.save({ id: "a", name: "A", mode: "append", text: "AAA2" }).ok, true);
+  raw = JSON.parse(fs.readFileSync(catalog, "utf8"));
+  assert.deepEqual(raw.prompts.map((p) => p.id), ["new-one", "a", "b"]);
+  assert.equal(raw.prompts.find((p) => p.id === "a").after, "tool:read");
+
+  // 显式带 after 的新建（导入）：仍追加在末尾，保留给定锚点
+  assert.equal(
+    store.save({ id: "imported", name: "I", mode: "append", text: "I", after: "__end__" }).ok,
+    true,
+  );
+  raw = JSON.parse(fs.readFileSync(catalog, "utf8"));
+  assert.deepEqual(raw.prompts.map((p) => p.id), ["new-one", "a", "b", "imported"]);
+  assert.equal(raw.prompts.find((p) => p.id === "imported").after, "__end__");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 // ── 6. 预览路由：按 Agent 预设转发；POST 带草稿 ────────────────────────────
 await testAsync("预览路由：GET/POST 都把 agentPreset 与草稿交给预览逻辑", async () => {
   const { handleSessions } = await import(new URL("scripts/lib/routes/sessions.mjs", PLUGIN));

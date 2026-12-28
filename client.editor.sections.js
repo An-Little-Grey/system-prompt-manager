@@ -589,7 +589,7 @@ window.__ModuleLoader__.load({
                     type: "button",
                     variant: "outline",
                     disabled: props.promptBusy || !!props.promptEdit,
-                    title: "新建一条个人提示词（默认放末尾，之后可拖到任意位置）",
+                    title: "新建一条个人提示词（默认放最前，之后可拖到任意位置）",
                     "data-pm-new-prompt": "1",
                     onClick: function () { props.onNewPrompt(); },
                   },

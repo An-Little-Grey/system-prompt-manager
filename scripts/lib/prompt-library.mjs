@@ -391,7 +391,7 @@ export function createPromptLibrary({ catalogPath, baseDir }) {
 //   2. **正文一律写进 prompts/<id>.md**，条目改成 `file` 形态。原先若为 `inline`
 //      就转成文件 —— 编辑器里长文本放 JSON 里不好维护。
 //   3. **写目录用覆盖式重写**（保留未知字段的顺序会失真，但可读性优先）；
-//      条目按原顺序保留，新条目追加在末尾。
+//      条目按原顺序保留，新条目插在最前（v0.9.1 起：新建后容易找到）。
 
 const ID_RE = /^[a-z0-9][a-z0-9._-]*$/i;
 
@@ -506,11 +506,15 @@ export function createPromptStore({ catalogPath, baseDir }) {
         mode,
       };
       if (requestedOwner) entry.agentPreset = requestedOwner;
-      const after =
-        typeof input?.after === "string" && input.after
-          ? input.after
-          : targetPrev && typeof targetPrev.after === "string" && targetPrev.after
-            ? targetPrev.after
+      const explicitAfter = typeof input?.after === "string" && input.after;
+      const after = explicitAfter
+        ? explicitAfter
+        : targetPrev && typeof targetPrev.after === "string" && targetPrev.after
+          ? targetPrev.after
+          : created && clonedFrom === null
+            ? // v0.9.1：新建提示词默认放最前（在其他提示词前），
+              // 而不是 __end__ 沉到列表最底部找不到。
+              "__start__"
             : "__end__";
       entry.after = after;
       if (mode !== "none") {
@@ -539,7 +543,12 @@ export function createPromptStore({ catalogPath, baseDir }) {
       }
 
       if (clonedFrom) entries.splice(idx + 1, 0, entry);
-      else if (created) entries.push(entry);
+      else if (created) {
+        // 没有显式 after 的新建（设置页「新建提示词」）插到目录最前；
+        // 带 after 的导入仍追加在末尾，保留包里的先后顺序。
+        if (explicitAfter) entries.push(entry);
+        else entries.unshift(entry);
+      }
       else entries[idx] = entry;
 
       root.prompts = entries;

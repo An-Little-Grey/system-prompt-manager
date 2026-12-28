@@ -27,6 +27,39 @@
 
 ---
 
+## v0.9.2 — 修：Markdown 导入导出在多 Agent 预设下丢改写正文
+
+**症状**：
+
+1. 导入任何 Markdown 预设包，包里的「系统提示词改写正文」全部不生效 ——
+   导入看起来成功，段落却还是原生内容。
+2. 多 Agent 预设下导出当前预设时，只在某个 Agent 预设下单独改过的改写正文
+   （例如 chat / unrestricted 的人设、cordis 的 web 说明）不会进包；
+   导入后这些预设会退回通用改写或原生正文。
+
+**原因**：
+
+- `preset-transfer.mjs` 解析包时把改写记录的 `action` 字段丢了，而 `writeState`
+  里的 `normalizeOverrides` 会丢弃没有合法 `action` 的记录，于是整批改写都落不了盘。
+  （原有测试用的假 store 没走归一化，所以没逮住。）
+- 导出接口只读 `state.sectionOverrides`（通用表），没读
+  `state.sectionOverridesByAgentPreset`（按 Agent 预设独立的表）；
+  交换格式 v2 也没有这个字段。
+
+**修法**：
+
+- 解析改写记录时补回 `action: "replace"`，导入的改写正文能正常落盘。
+- 交换格式升级到 **version 3**（仍能读 v1 / v2 老包），新增
+  `preset.sectionOverridesByAgentPreset`：按 Agent 预设带出独立的改写正文
+  （带这个预设当前用到的段；与通用表完全一致的不用重复带；独立空表也保留，
+  避免导入后错误回退到通用改写）。
+- 导入预览与落盘对按 Agent 预设的改写同样做冲突检测：默认保留本地正文，
+  勾选 `overwriteSections` 才覆盖。测试用的假 store 改成跟真实 `writeState`
+  一样走 `normalizeOverrides`，以后漏字段会被拦住。
+- 导出时若预设引用的提示词在库里不存在，明确报 400，不再产出一个导入必失败的包。
+- 回归：76 项测试全过（导入导出 12 → 16 项，新增按预设改写 round-trip / 导出 /
+  冲突 / 缺提示词保护）。
+
 ## v0.9.1 — 新建提示词默认放在其他提示词前
 
 **症状**：新建一条个人提示词并保存后，它落在系统提示词列表的最底部

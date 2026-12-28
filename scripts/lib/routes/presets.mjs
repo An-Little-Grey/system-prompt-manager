@@ -122,7 +122,21 @@ export async function handlePresets(request, url, deps) {
       for (const variant of Object.values(variants)) {
         for (const pid of variant?.prompts ?? []) usedIds.add(pid);
       }
-      // 缺正文的条目（库被删过）跳过，不让整次导出失败。
+      // 缺正文的条目（库被删过）不能静默跳过 —— 否则导出的包里变体还引用着
+      // 这个 id，导入时会被判成「引用了包里没有的提示词」而整包拒收。
+      const missingIds = [...usedIds].filter((pid) => !library.resolve(pid));
+      if (missingIds.length > 0) {
+        diag.lastPresets = "export-missing-prompt";
+        return jsonOf(
+          {
+            error:
+              "提示词库里缺少这些提示词，先补回或从预设里移除后再导出：" +
+              missingIds.join("、"),
+            missing: missingIds,
+          },
+          400,
+        );
+      }
       const prompts = [...usedIds].map((pid) => library.resolve(pid)).filter(Boolean);
       // 改写正文：任何一层勾过就带上，否则导入方会「有 tag 没正文」。
       const listed = new Set(preset.selection?.listed ?? []);
@@ -132,12 +146,40 @@ export async function handlePresets(request, url, deps) {
       const sectionOverrides = Object.fromEntries(
         Object.entries(exporting.sectionOverrides ?? {}).filter(([name]) => listed.has(name)),
       );
+      // v0.9.2：按 Agent 预设独立的改写正文也要带上。
+      //
+      // 某个 Agent 预设下改过正文后，state.sectionOverridesByAgentPreset[ap]
+      // 会存一份独立表（不再回退通用表）。导出只带 sectionOverrides 的话，
+      // 导入方拿通用那份顶替 —— chat / unrestricted 等预设的专属改写会丢。
+      //
+      // 只带这个 Agent 预设当前真正用到的段（有变体用变体的 listed，没有就
+      // 沿通用）；跟通用表完全一致的不必单独带（导入后回退通用即可）。
+      const sectionOverridesByAgentPreset = {};
+      for (const [agentPreset, table] of Object.entries(
+        exporting.sectionOverridesByAgentPreset ?? {},
+      )) {
+        if (!table || typeof table !== "object" || Array.isArray(table)) continue;
+        const variant = variants[agentPreset];
+        const layerListed = new Set(
+          (variant ? variant.selection?.listed : preset.selection?.listed) ?? [],
+        );
+        const own = {};
+        let differs = false;
+        for (const name of layerListed) {
+          const value = table[name];
+          if (value) own[name] = value;
+          const shared = exporting.sectionOverrides?.[name];
+          if ((value?.text ?? null) !== (shared?.text ?? null)) differs = true;
+        }
+        if (differs) sectionOverridesByAgentPreset[agentPreset] = own;
+      }
       let markdown;
       try {
         markdown = serializePresetBundle({
           preset,
           prompts,
           sectionOverrides,
+          sectionOverridesByAgentPreset,
           dshVersion: typeof dshVersion === "function" ? dshVersion() : null,
         });
       } catch (err) {
@@ -260,10 +302,31 @@ export async function handlePresets(request, url, deps) {
           sectionConflicts.push({ name, type: "section", reason: "改写正文不同" });
         }
       }
+      for (const [agentPreset, table] of Object.entries(
+        incoming.sectionOverridesByAgentPreset ?? {},
+      )) {
+        const existingTable = state.sectionOverridesByAgentPreset?.[agentPreset];
+        for (const [name, value] of Object.entries(table)) {
+          // 独立表存在时不再回退通用表；没有独立表时当前生效的就是通用表。
+          const current = existingTable ? existingTable[name] : state.sectionOverrides?.[name];
+          if (current && current.text !== value.text) {
+            sectionConflicts.push({
+              name,
+              type: "section",
+              agentPreset,
+              reason: `Agent 预设「${agentPreset}」的改写正文不同`,
+            });
+          }
+        }
+      }
+      const rewriteNames = new Set(Object.keys(incoming.sectionOverrides ?? {}));
+      for (const table of Object.values(incoming.sectionOverridesByAgentPreset ?? {})) {
+        for (const name of Object.keys(table)) rewriteNames.add(name);
+      }
       const preview = {
         name: incoming.name,
         prompts: incoming.prompts.length,
-        rewrites: Object.keys(incoming.sectionOverrides ?? {}).length,
+        rewrites: rewriteNames.size,
         variants: Object.keys(incoming.byAgentPreset ?? {}).length,
         formatVersion: bundle.version,
         dshVersion: bundle.dshVersion,
@@ -340,13 +403,54 @@ export async function handlePresets(request, url, deps) {
           ? incoming.sectionOverrides
           : Object.fromEntries(
               Object.entries(incoming.sectionOverrides ?? {}).filter(
-                ([name]) => !sectionConflicts.some((x) => x.name === name),
+                ([name]) =>
+                  !sectionConflicts.some((x) => !x.agentPreset && x.name === name),
               ),
             );
-      writeState({
+      // 按 Agent 预设独立的改写正文：写成 state.sectionOverridesByAgentPreset。
+      // 冲突默认保留本地内容；还没有独立表时把本地生效的通用改写带进新表，
+      // 否则新建独立表会让本地这条改写在当前 Agent 预设下失效。
+      const incomingScoped = incoming.sectionOverridesByAgentPreset ?? {};
+      const scopedPatch = {};
+      let scopedApplied = 0;
+      for (const [agentPreset, table] of Object.entries(incomingScoped)) {
+        const existingTable =
+          state.sectionOverridesByAgentPreset?.[agentPreset] &&
+          typeof state.sectionOverridesByAgentPreset[agentPreset] === "object" &&
+          !Array.isArray(state.sectionOverridesByAgentPreset[agentPreset])
+            ? state.sectionOverridesByAgentPreset[agentPreset]
+            : null;
+        const nextTable = existingTable ? { ...existingTable } : {};
+        for (const [name, value] of Object.entries(table)) {
+          const current = existingTable ? existingTable[name] : state.sectionOverrides?.[name];
+          const conflict = !!(current && current.text !== value.text);
+          if (conflict && body?.overwriteSections !== true) {
+            if (!existingTable && current) nextTable[name] = { ...current };
+            continue;
+          }
+          nextTable[name] = {
+            action: "replace",
+            text: value.text,
+            original: value.original,
+            originalHash: value.originalHash,
+            savedAt: value.savedAt,
+            acceptedDrift: value.acceptedDrift === true,
+          };
+          scopedApplied += 1;
+        }
+        scopedPatch[agentPreset] = nextTable;
+      }
+      const patch = {
         presets: { ...state.presets, [id]: preset },
         sectionOverrides: { ...state.sectionOverrides, ...sections },
-      });
+      };
+      if (Object.keys(scopedPatch).length > 0) {
+        patch.sectionOverridesByAgentPreset = {
+          ...(state.sectionOverridesByAgentPreset ?? {}),
+          ...scopedPatch,
+        };
+      }
+      writeState(patch);
       syncInjector(ctx);
       diag.lastPresets = `import:${id}`;
       return jsonOf({
@@ -357,7 +461,7 @@ export async function handlePresets(request, url, deps) {
         preview,
         applied: {
           prompts: incoming.prompts.length,
-          rewrites: Object.keys(sections).length,
+          rewrites: Object.keys(sections).length + scopedApplied,
           variants: Object.keys(incoming.byAgentPreset ?? {}).length,
         },
       });

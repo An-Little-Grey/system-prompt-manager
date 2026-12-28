@@ -3,13 +3,14 @@
 // 用法：node test/transfer.mjs
 //
 // 覆盖：
-//   1. 导出 → 解析 round-trip（version 2：变体 + 锚点 + 改写正文都不丢）
+//   1. 导出 → 解析 round-trip（version 3：变体 + 锚点 + 通用/按预设改写正文都不丢）
 //   2. 能读上游 0.4.0 的 version 1 包（没有变体）
 //   3. 坏包一律拒绝：太大 / 不是本格式 / 未知版本 / 重复 id / 变体引用不存在的提示词
 //   4. 路由：import-preview 不落盘；import-commit 落盘且**不自动启用**
 //   5. 冲突：同 id 正文不同 → 另存 `<id>-imported`，原条目不动；
 //      改写正文不同 → 默认不覆盖，要求 overwriteSections 才覆盖
-//   6. 路由：导出只带「被勾选过」的改写正文；未知预设 404
+//   6. 路由：导出只带「被勾选过」的改写正文；按 Agent 预设独立的改写随包带出；
+//      缺提示词明确报错；未知预设 404
 //
 // 全程用内存假库，不碰真实用户数据。
 
@@ -22,6 +23,7 @@ const PLUGIN = process.env.PM_PLUGIN_DIR
 const transfer = await import(new URL("scripts/lib/preset-transfer.mjs", PLUGIN));
 const presets = await import(new URL("scripts/lib/presets.mjs", PLUGIN));
 const selectionLib = await import(new URL("scripts/lib/prompt-selection.mjs", PLUGIN));
+const overridesLib = await import(new URL("scripts/lib/section-overrides.mjs", PLUGIN));
 const { handlePresets } = await import(new URL("scripts/lib/routes/presets.mjs", PLUGIN));
 
 let passed = 0;
@@ -45,6 +47,7 @@ function makeStore(initial) {
     global: { enabled: true, presetId: null },
     assignments: {},
     sectionOverrides: {},
+    sectionOverridesByAgentPreset: {},
     sessionSectionOverrides: {},
     presets: {},
     hasLoaded: true,
@@ -56,7 +59,16 @@ function makeStore(initial) {
       if (patch.presets) state.presets = JSON.parse(JSON.stringify(patch.presets));
       if (patch.global) state.global = { ...state.global, ...patch.global };
       if (patch.assignments) state.assignments = { ...patch.assignments };
-      if (patch.sectionOverrides) state.sectionOverrides = JSON.parse(JSON.stringify(patch.sectionOverrides));
+      // 跟真实 writeState 一样走一遍 normalizeOverrides：缺 action 的记录会被丢，
+      // 这样「解析漏 action → 导入后改写正文全没了」的回归才拦得住。
+      if (patch.sectionOverrides) {
+        state.sectionOverrides = overridesLib.normalizeOverrides(patch.sectionOverrides);
+      }
+      if (patch.sectionOverridesByAgentPreset) {
+        state.sectionOverridesByAgentPreset = overridesLib.normalizeOverrideTables(
+          patch.sectionOverridesByAgentPreset,
+        );
+      }
     },
     state,
   };
@@ -160,7 +172,7 @@ await testAsync("导出 → 解析：变体、锚点、改写正文、提示词�
   const md = transfer.serializePresetBundle({ preset, prompts, sectionOverrides: overrides, dshVersion: "0.3.0-rc.4" });
   const parsed = transfer.parsePresetBundle(md);
 
-  assert.equal(parsed.version, 2);
+  assert.equal(parsed.version, 3);
   assert.equal(parsed.dshVersion, "0.3.0-rc.4");
   assert.equal(parsed.preset.name, "写代码");
   assert.equal(parsed.preset.note, "给后端用");
@@ -174,6 +186,40 @@ await testAsync("导出 → 解析：变体、锚点、改写正文、提示词�
   assert.deepEqual(parsed.preset.byAgentPreset.standard.prompts, ["b"]);
   assert.deepEqual(parsed.preset.byAgentPreset.standard.anchors, { b: "__start__" });
   assert.equal(parsed.preset.sectionOverrides["tool:bash"].text, "改过的 bash");
+  assert.equal(parsed.preset.sectionOverrides["tool:bash"].action, "replace");
+});
+
+await testAsync("导出 → 解析：按 Agent 预设独立的改写正文（含空表）也保留", () => {
+  const preset = presets.setVariant(
+    presets.capturePreset({ name: "多预设", prompts: ["a"] }),
+    "chat",
+    {
+      prompts: [],
+      selection: { listed: ["deployment:persona-prefix"], excluded: [], sections: {}, known: [] },
+    },
+  );
+  const md = transfer.serializePresetBundle({
+    preset,
+    prompts: [{ id: "a", name: "A", text: "AAA", after: "__start__" }],
+    sectionOverrides: { "tool:bash": { text: "通用改写", original: "o", originalHash: "h", savedAt: "" } },
+    sectionOverridesByAgentPreset: {
+      chat: {
+        "deployment:persona-prefix": {
+          action: "replace",
+          text: "聊天专属人设",
+          original: "原生人设",
+          originalHash: "h2",
+          savedAt: "",
+        },
+      },
+      minimal: {},
+    },
+  });
+  const parsed = transfer.parsePresetBundle(md);
+  assert.equal(parsed.version, 3);
+  assert.equal(parsed.preset.sectionOverridesByAgentPreset.chat["deployment:persona-prefix"].text, "聊天专属人设");
+  assert.equal(parsed.preset.sectionOverridesByAgentPreset.chat["deployment:persona-prefix"].action, "replace");
+  assert.deepEqual(parsed.preset.sectionOverridesByAgentPreset.minimal, {});
 });
 
 await testAsync("解析：上游 0.4.0 的 version 1 包能读，且变体为空", () => {
@@ -259,6 +305,17 @@ function bundleMarkdown() {
       { id: "b", name: "B", text: "BBB", after: "__end__" },
     ],
     sectionOverrides: { "tool:bash": { text: "导入的改写", original: "原生", originalHash: "h", savedAt: "" } },
+    sectionOverridesByAgentPreset: {
+      chat: {
+        "deployment:persona-prefix": {
+          action: "replace",
+          text: "导入的聊天人设",
+          original: "原生人设",
+          originalHash: "h3",
+          savedAt: "",
+        },
+      },
+    },
   });
 }
 
@@ -271,7 +328,7 @@ await testAsync("路由：import-preview 只返回预览，不写任何状态", 
   assert.equal(res.status, 200);
   assert.equal(res.body.preview.name, "导入的预设");
   assert.equal(res.body.preview.prompts, 2);
-  assert.equal(res.body.preview.rewrites, 1);
+  assert.equal(res.body.preview.rewrites, 2);
   assert.equal(res.body.preview.variants, 1);
   assert.equal(res.body.preview.conflicts.name, false);
   assert.equal(JSON.stringify(store.state), before, "预览不能改状态");
@@ -291,6 +348,11 @@ await testAsync("路由：import-commit 写入库 + 预设（含变体与锚点�
   assert.deepEqual(store.state.presets[id].byAgentPreset.standard.prompts, ["b"]);
   assert.deepEqual(store.state.presets[id].byAgentPreset.standard.anchors, { b: "__start__" });
   assert.equal(store.state.sectionOverrides["tool:bash"].text, "导入的改写");
+  assert.equal(
+    store.state.sectionOverridesByAgentPreset.chat["deployment:persona-prefix"].text,
+    "导入的聊天人设",
+    "按 Agent 预设独立的改写正文也要写进独立表（不能丢 action）",
+  );
   assert.equal(store.state.global.presetId, null, "导入不能自动启用");
 });
 
@@ -313,14 +375,18 @@ await testAsync("冲突：同 id 正文不同 → 另存 <id>-imported，原条�
 await testAsync("冲突：改写正文不同 → 默认不覆盖，overwriteSections 才覆盖", async () => {
   const lib = makeLibrary(LIB);
   const store1 = makeStore({
-    sectionOverrides: { "tool:bash": { text: "本地已经改过", original: "o", originalHash: "h", savedAt: "" } },
+    sectionOverrides: {
+      "tool:bash": { action: "replace", text: "本地已经改过", original: "o", originalHash: "h", savedAt: "" },
+    },
   });
   const r1 = await post(depsOf(store1, lib), { action: "import-commit", markdown: bundleMarkdown() });
   assert.equal(r1.status, 200);
   assert.equal(store1.state.sectionOverrides["tool:bash"].text, "本地已经改过", "默认保留本地正文");
 
   const store2 = makeStore({
-    sectionOverrides: { "tool:bash": { text: "本地已经改过", original: "o", originalHash: "h", savedAt: "" } },
+    sectionOverrides: {
+      "tool:bash": { action: "replace", text: "本地已经改过", original: "o", originalHash: "h", savedAt: "" },
+    },
   });
   const r2 = await post(depsOf(store2, makeLibrary(LIB)), {
     action: "import-commit",
@@ -329,6 +395,53 @@ await testAsync("冲突：改写正文不同 → 默认不覆盖，overwriteSect
   });
   assert.equal(r2.status, 200);
   assert.equal(store2.state.sectionOverrides["tool:bash"].text, "导入的改写");
+});
+
+await testAsync("冲突：按 Agent 预设独立的改写正文，默认保留本地、overwriteSections 才覆盖", async () => {
+  const md = bundleMarkdown();
+  const existingScoped = {
+    chat: {
+      "deployment:persona-prefix": {
+        action: "replace",
+        text: "本地聊天人设",
+        original: "原生人设",
+        originalHash: "h3",
+        savedAt: "",
+      },
+    },
+  };
+  const store1 = makeStore({ sectionOverridesByAgentPreset: existingScoped });
+  const preview = await post(depsOf(store1, makeLibrary(LIB)), {
+    action: "import-preview",
+    markdown: md,
+  });
+  assert.ok(
+    preview.body.preview.conflicts.sections.some(
+      (x) => x.agentPreset === "chat" && x.name === "deployment:persona-prefix",
+    ),
+    "预览要报出按 Agent 预设的改写冲突",
+  );
+  const r1 = await post(depsOf(store1, makeLibrary(LIB)), {
+    action: "import-commit",
+    markdown: md,
+  });
+  assert.equal(r1.status, 200);
+  assert.equal(
+    store1.state.sectionOverridesByAgentPreset.chat["deployment:persona-prefix"].text,
+    "本地聊天人设",
+  );
+
+  const store2 = makeStore({ sectionOverridesByAgentPreset: existingScoped });
+  const r2 = await post(depsOf(store2, makeLibrary(LIB)), {
+    action: "import-commit",
+    markdown: md,
+    overwriteSections: true,
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(
+    store2.state.sectionOverridesByAgentPreset.chat["deployment:persona-prefix"].text,
+    "导入的聊天人设",
+  );
 });
 
 // ── 5. 路由：导出 ─────────────────────────────────────────────────────────
@@ -341,8 +454,8 @@ await testAsync("导出：带出被勾选过的改写正文，未被任何一层
   const store = makeStore({
     presets: { p1: preset },
     sectionOverrides: {
-      "tool:bash": { text: "带出去", original: "o", originalHash: "h", savedAt: "" },
-      "tool:read": { text: "不该带", original: "o", originalHash: "h", savedAt: "" },
+      "tool:bash": { action: "replace", text: "带出去", original: "o", originalHash: "h", savedAt: "" },
+      "tool:read": { action: "replace", text: "不该带", original: "o", originalHash: "h", savedAt: "" },
     },
   });
   const deps = depsOf(store, makeLibrary(LIB));
@@ -354,6 +467,73 @@ await testAsync("导出：带出被勾选过的改写正文，未被任何一层
   const parsed = transfer.parsePresetBundle(md);
   assert.deepEqual(Object.keys(parsed.preset.sectionOverrides), ["tool:bash"]);
   assert.equal(parsed.preset.prompts[0].id, "a");
+});
+
+await testAsync("导出：按 Agent 预设独立的改写正文随包带出（与通用一致的不用重复带）", async () => {
+  let preset = presets.capturePreset({
+    name: "多预设导出",
+    prompts: ["a"],
+    selection: { listed: ["tool:bash"], excluded: [], sections: {}, known: [] },
+  });
+  preset = presets.setVariant(preset, "chat", {
+    prompts: [],
+    selection: {
+      listed: ["tool:bash", "deployment:persona-prefix"],
+      excluded: [],
+      sections: {},
+      known: [],
+    },
+  });
+  const sharedBash = {
+    action: "replace",
+    text: "通用 bash",
+    original: "o",
+    originalHash: "h",
+    savedAt: "",
+  };
+  const store = makeStore({
+    presets: { p1: preset },
+    sectionOverrides: { "tool:bash": sharedBash },
+    sectionOverridesByAgentPreset: {
+      chat: {
+        "tool:bash": { ...sharedBash, text: "chat 专用 bash" },
+        "deployment:persona-prefix": {
+          action: "replace",
+          text: "chat 人设",
+          original: "原生人设",
+          originalHash: "h2",
+          savedAt: "",
+        },
+        "tool:read": { action: "replace", text: "未勾选不该带", original: "o", originalHash: "h", savedAt: "" },
+      },
+      minimal: { "tool:bash": { ...sharedBash } },
+    },
+  });
+  const deps = depsOf(store, makeLibrary(LIB));
+  const url = new URL(`http://x${PRESETS_PATH}?export=1&id=p1`);
+  const res = await handlePresets(new Request(url), url, deps);
+  assert.equal(res.status, 200);
+  const parsed = transfer.parsePresetBundle(await res.text());
+  assert.deepEqual(Object.keys(parsed.preset.sectionOverridesByAgentPreset), ["chat"]);
+  assert.deepEqual(
+    Object.keys(parsed.preset.sectionOverridesByAgentPreset.chat).sort(),
+    ["deployment:persona-prefix", "tool:bash"],
+  );
+  assert.equal(parsed.preset.sectionOverridesByAgentPreset.chat["tool:bash"].text, "chat 专用 bash");
+  assert.equal(
+    parsed.preset.sectionOverridesByAgentPreset.chat["deployment:persona-prefix"].text,
+    "chat 人设",
+  );
+});
+
+await testAsync("导出：提示词库里缺条目时明确报错，不产出导不回去的坏包", async () => {
+  const preset = presets.capturePreset({ name: "缺提示词", prompts: ["ghost"] });
+  const store = makeStore({ presets: { p1: preset } });
+  const deps = depsOf(store, makeLibrary(LIB));
+  const url = new URL(`http://x${PRESETS_PATH}?export=1&id=p1`);
+  const res = await handlePresets(new Request(url), url, deps);
+  assert.equal(res.status, 400);
+  assert.match(res.body.error, /ghost/);
 });
 
 await testAsync("导出：未知预设 404", async () => {

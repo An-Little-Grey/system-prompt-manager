@@ -27,7 +27,7 @@ DeepSeek Harness（DSH）的**系统提示词管理器**插件：把「个人提
 | 预览搬到设置页 | 显示当前 Agent 预设下模型最终收到的完整系统提示词，并标出哪些段落是本插件注入的 |
 | 修 DSH 0.3 的消息发送失败 | 插入的段落补上数值 `order`，否则 `system/message` 会因 `order: undefined` 被判为非 JSON 可序列化 |
 | 坏数据先备份再处理 | 读到坏数据会先备份成 `…state.json.bak-<时间>-<原因>.json`，再修活动配置 |
-| 预设 Markdown 导入导出 | 把一条预设（含 Agent 预设变体、锚点、改写正文）导出成可读的 Markdown 文件；导入前先预览冲突，不自动启用 |
+| 预设 Markdown 导入导出 | 把一条预设（含 Agent 预设变体、锚点、通用与按预设独立的改写正文）导出成可读的 Markdown 文件；导入前先预览冲突，不自动启用 |
 
 ## 安装
 
@@ -71,7 +71,7 @@ dsh plugin --profile <profile> add github:An-Little-Grey/system-prompt-manager
   跟现有的哪些撞了），点「导入」才真正写入。导入**不会自动启用**该预设。
 
 冲突一律不覆盖你的现有内容：提示词同 id 但正文不同会另存成 `id-imported`；同名预设会自动改名；
-系统提示词改写正文不同时保留本地版本。
+系统提示词改写正文不同时保留本地版本（按 Agent 预设独立保存的改写同样按这个规则处理）。
 
 ## 数据在哪
 
@@ -97,7 +97,7 @@ dsh plugin --profile <profile> add github:An-Little-Grey/system-prompt-manager
 ## 开发
 
 ```bash
-npm test              # 64 项：29 项逻辑/路由 + 13 项「独立于旧插件」+ 12 项导入导出 + 4 项界面行为 + 6 项提示词作用域
+npm test              # 76 项：32 项逻辑/路由 + 13 项「独立于旧插件」+ 16 项导入导出 + 4 项界面行为 + 6 项提示词作用域 + 5 项 complete 段落
 npm run check:identity # 包名 / 客户端 chunk 注册 id / 路由 / 版本 四处对齐
 npm run bump:rev       # 改了 client.*.js 分块后跑一次，让浏览器重新拉分块
 ```

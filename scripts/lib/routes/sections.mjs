@@ -11,6 +11,9 @@ import {
   effectiveSectionOverrides,
   writableSectionOverrides,
 } from "../section-overrides.mjs";
+import { isSafeKey } from "../safe-keys.mjs";
+
+const MAX_AGENT_PRESET_ID = 80;
 
 function storedRewriteRows(overrides) {
   return Object.entries(overrides ?? {}).map(([name, override]) => ({
@@ -87,13 +90,12 @@ export async function handleSections(request, url, deps) {
    */
   function targetScopeAgentPreset(body, displayAgentPreset) {
     if (body && Object.prototype.hasOwnProperty.call(body, "scopeAgentPreset")) {
-      return typeof body.scopeAgentPreset === "string" && body.scopeAgentPreset
-        ? body.scopeAgentPreset
-        : null;
+      const value = typeof body.scopeAgentPreset === "string" ? body.scopeAgentPreset : "";
+      return isSafeKey(value) && value.length <= MAX_AGENT_PRESET_ID ? value : null;
     }
     if (url.searchParams.has("scopeAgentPreset")) {
       const fromQuery = url.searchParams.get("scopeAgentPreset") ?? "";
-      return fromQuery || null;
+      return isSafeKey(fromQuery) && fromQuery.length <= MAX_AGENT_PRESET_ID ? fromQuery : null;
     }
     return displayAgentPreset;
   }

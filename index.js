@@ -8,12 +8,21 @@ import {
   existsSync,
   copyFileSync,
   readdirSync,
+  renameSync,
+  unlinkSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createSessionInjector } from "./scripts/lib/session-injection.mjs";
-import { createPromptLibrary, createPromptStore, estimateTokens, mergePromptsIntoSections, CATEGORIES } from "./scripts/lib/prompt-library.mjs";
+import {
+  createPromptLibrary,
+  createPromptStore,
+  estimateTokens,
+  mergePromptsIntoSections,
+  escapeTemplateBraces,
+  CATEGORIES,
+} from "./scripts/lib/prompt-library.mjs";
 import {
   normalizeOverrides,
   resolveOverrides,
@@ -49,6 +58,7 @@ import { createAgentPresetReader } from "./scripts/lib/agent-presets.mjs";
 import { findEmptySlots, SECTION_SLOTS } from "./scripts/lib/section-slots.mjs";
 import { toInjectorState, normalizeSectionsInput, selectionFromSectionsInput } from "./scripts/lib/state-helpers.mjs";
 import { createDiagnostics } from "./scripts/lib/diagnostics.mjs";
+import { setOwnKey, safeEntries } from "./scripts/lib/safe-keys.mjs";
 import { migrateLibraryOutOfPackage } from "./scripts/lib/library-migration.mjs";
 import { inheritStateFile } from "./scripts/lib/state-inherit.mjs";
 import {
@@ -71,7 +81,7 @@ import { handleLibrary } from "./scripts/lib/routes/library.mjs";
 
 const PLUGIN_ID = "system-prompt-manager";
 const PLUGIN_NAME = "系统提示词管理";
-const PLUGIN_VERSION = "0.9.3";
+const PLUGIN_VERSION = "0.9.4";
 
 export const STATE_PATH = "/api/system-prompt-manager/state";
 export const ASSIGN_PATH = "/api/system-prompt-manager/assign";
@@ -362,16 +372,34 @@ function prunePresets(alive) {
     const kept = value.filter((x) => alive(x));
     return { kept, ghost: value.filter((x) => !alive(x)) };
   };
+  const pruneAnchors = (anchors) => {
+    const raw = anchors && typeof anchors === "object" && !Array.isArray(anchors) ? anchors : {};
+    const kept = {};
+    const ghost = [];
+    for (const [promptId, after] of Object.entries(raw)) {
+      if (alive(promptId)) kept[promptId] = after;
+      else ghost.push(promptId);
+    }
+    return { kept, ghost, changed: ghost.length > 0 };
+  };
   for (const [id, p] of Object.entries(s.presets)) {
     const flat = pruneList(p.prompts);
     const ghost = [...flat.ghost];
+    const genericAnchors = pruneAnchors(p.anchors);
+    ghost.push(...genericAnchors.ghost.map((name) => `锚点:${name}`));
     let variantsChanged = false;
     const byAgentPreset = {};
     for (const [ap, content] of Object.entries(p.byAgentPreset ?? {})) {
       const one = pruneList(content?.prompts);
       ghost.push(...one.ghost);
-      if (one.ghost.length > 0) variantsChanged = true;
-      byAgentPreset[ap] = { ...content, prompts: one.kept };
+      const anchors = pruneAnchors(content?.anchors);
+      ghost.push(...anchors.ghost.map((name) => `锚点:${ap}/${name}`));
+      if (one.ghost.length > 0 || anchors.changed) variantsChanged = true;
+      byAgentPreset[ap] = {
+        ...content,
+        prompts: one.kept,
+        ...(anchors.changed ? { anchors: anchors.kept } : {}),
+      };
     }
     if (ghost.length === 0) {
       next[id] = p;
@@ -382,6 +410,7 @@ function prunePresets(alive) {
     next[id] = normalizePreset({
       ...p,
       prompts: flat.kept,
+      ...(genericAnchors.changed ? { anchors: genericAnchors.kept } : {}),
       byAgentPreset: variantsChanged ? byAgentPreset : p.byAgentPreset,
     });
   }
@@ -391,7 +420,8 @@ function prunePresets(alive) {
 
 function readState() {
   try {
-const parsed = JSON.parse(readFileSync(stateFilePath(), "utf8"));
+    const rawText = readFileSync(stateFilePath(), "utf8").replace(/^\uFEFF/, "");
+    const parsed = JSON.parse(rawText);
     backupBeforeUpgrade(parsed);
     const out = {
       global: { enabled: false, presetId: null },
@@ -439,10 +469,9 @@ const parsed = JSON.parse(readFileSync(stateFilePath(), "utf8"));
     }
     const perSession = parsed?.sessionSectionOverrides;
     if (perSession && typeof perSession === "object" && !Array.isArray(perSession)) {
-      for (const [sid, table] of Object.entries(perSession)) {
-        if (typeof sid !== "string" || !sid) continue;
+      for (const [sid, table] of safeEntries(perSession)) {
         const norm = normalizeOverrides(table);
-        if (Object.keys(norm).length > 0) out.sessionSectionOverrides[sid] = norm;
+        if (Object.keys(norm).length > 0) setOwnKey(out.sessionSectionOverrides, sid, norm);
       }
     }
     ensureDefaultPreset(out);
@@ -508,7 +537,9 @@ function auditDroppedPresets(rawPresets, presets) {
       continue;
     }
     for (const key of Object.keys(rawVariants)) {
-      if (!norm.byAgentPreset || !norm.byAgentPreset[key]) droppedVariants.push(`${id}/${key}`);
+      if (!norm.byAgentPreset || !Object.prototype.hasOwnProperty.call(norm.byAgentPreset, key)) {
+        droppedVariants.push(`${id}/${key}`);
+      }
     }
   }
   if (dropped.length === 0 && droppedVariants.length === 0) return;
@@ -530,7 +561,8 @@ function auditDroppedPresets(rawPresets, presets) {
 function hoistPresetSections(out, preset, id) {
   const move = (content) => {
     for (const [name, override] of Object.entries(content?.selection?.sections ?? {})) {
-      if (out.sectionOverrides[name] || !override || typeof override.text !== "string") continue;
+      if (out.sectionOverrides[name] || !override || override.action === "disable") continue;
+      if (typeof override.text !== "string") continue;
       out.sectionOverrides[name] = {
         action: "replace",
         text: override.text,
@@ -573,34 +605,33 @@ function migrateLegacyState(out, parsed) {
   const map = parsed?.assignments;
   if (!map || typeof map !== "object" || Array.isArray(map)) return;
   const MIGRATED = "（旧配置）";
-  for (const [sid, value] of Object.entries(map)) {
-    if (typeof sid !== "string" || !sid) continue;
+  for (const [sid, value] of safeEntries(map)) {
     if (Array.isArray(value)) {
       const prompts = value.filter((x) => typeof x === "string" && x && x !== NONE_SENTINEL);
       if (prompts.length === 0) {
-        out.assignments[sid] = null;
+        setOwnKey(out.assignments, sid, null);
         continue;
       }
       const same = matchPreset({ prompts, sections: {} }, out.presets);
       if (same) {
-        out.assignments[sid] = same.id;
+        setOwnKey(out.assignments, sid, same.id);
         continue;
       }
       const name = `${MIGRATED} ${prompts.slice(0, 3).join("、")}`;
       const byName = Object.entries(out.presets).find(([, p]) => p.name === name);
       if (byName) {
-        out.assignments[sid] = byName[0];
+        setOwnKey(out.assignments, sid, byName[0]);
         continue;
       }
       const id = presetId(name, Object.keys(out.presets));
       out.presets[id] = capturePreset({ name, prompts, sections: {} });
-      out.assignments[sid] = id;
+      setOwnKey(out.assignments, sid, id);
       continue;
     }
     if (value === null) {
-      out.assignments[sid] = null;
+      setOwnKey(out.assignments, sid, null);
     } else if (typeof value === "string" && value && value !== NONE_SENTINEL) {
-      out.assignments[sid] = value;
+      setOwnKey(out.assignments, sid, value);
     }
   }
 
@@ -658,7 +689,7 @@ function migrateLegacyState(out, parsed) {
 
   const sessionLegacy = parsed?.sessionSectionOverrides;
   if (sessionLegacy && typeof sessionLegacy === "object" && !Array.isArray(sessionLegacy)) {
-    for (const [sid, table] of Object.entries(sessionLegacy)) {
+    for (const [sid, table] of safeEntries(sessionLegacy)) {
       const sel = selectionFromSectionsInput(table);
       if (sel.listed.length === 0 && sel.excluded.length === 0) continue;
       const baseId = typeof out.assignments[sid] === "string" ? out.assignments[sid] : null;
@@ -678,7 +709,7 @@ function migrateLegacyState(out, parsed) {
           },
         });
       }
-      out.assignments[sid] = id;
+      setOwnKey(out.assignments, sid, id);
     }
   }
 }
@@ -784,19 +815,38 @@ function writeState(state) {
       hasLoaded: onDisk.hasLoaded === true,
       updatedAt: new Date().toISOString(),
     };
-    writeFileSync(stateWritePath(), JSON.stringify(merged, null, 2), "utf8");
-  } catch {
+    const file = stateWritePath();
+    const tmp = `${file}.tmp`;
+    try {
+      writeFileSync(tmp, JSON.stringify(merged, null, 2), "utf8");
+      renameSync(tmp, file);
+    } catch (err) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        /* 忽略 */
+      }
+      throw err;
+    }
+    return true;
+  } catch (err) {
+    // 以前这里静默吞掉：磁盘只读/满的时候接口照样回 ok，用户以为保存了。
+    try {
+      console.error(`[${PLUGIN_ID}] 写入状态文件失败：${err?.message ?? String(err)}`);
+    } catch {
+      /* 忽略 */
+    }
+    return false;
   }
 }
 
 function pickPresetAssignments(state, onDisk) {
   if (!state || !("assignments" in state) || !state.assignments) return onDisk.assignments;
   const out = {};
-  for (const [sid, v] of Object.entries(state.assignments)) {
-    if (typeof sid !== "string" || !sid) continue;
+  for (const [sid, v] of safeEntries(state.assignments)) {
     if (Array.isArray(v)) return onDisk.assignments;
-    if (v === null) out[sid] = null;
-    else if (typeof v === "string" && v) out[sid] = v;
+    if (v === null) setOwnKey(out, sid, null);
+    else if (typeof v === "string" && v) setOwnKey(out, sid, v);
   }
   return out;
 }
@@ -986,7 +1036,20 @@ function applyInner(ctx) {
       }
     };
     ctx.on("agent-preset/selected", onAgentPreset);
+    // 其它插件可能在运行中注册/改动系统提示词段落（尤其 complete 段落）。
+    // 收到变更通知后重探一次 complete 遮蔽，避免我们缓存的原文过期。
+    let shadowRefreshTimer = null;
+    const onSystemPromptChange = () => {
+      if (injector.isRefreshingShadows()) return;
+      if (shadowRefreshTimer) clearTimeout(shadowRefreshTimer);
+      shadowRefreshTimer = setTimeout(() => {
+        shadowRefreshTimer = null;
+        injector.refreshShadows();
+      }, 120);
+    };
+    ctx.on("system-prompt/change", onSystemPromptChange);
     return () => {
+      if (shadowRefreshTimer) clearTimeout(shadowRefreshTimer);
       injector.disposeAll();
     };
   });
@@ -1002,6 +1065,11 @@ function applyInner(ctx) {
    *    所以这里直接拼接与真实装配一致，不需要猜原生段的 order。
    */
   async function previewForAgentPreset(agentPresetId, draft) {
+    try {
+      await agentPresets.list();
+    } catch {
+      /* 名单取不到就按下面兜底 */
+    }
     const state = readState();
     const ap =
       typeof agentPresetId === "string" && agentPresetId ? agentPresetId : agentPresets.defaultId();
@@ -1063,13 +1131,24 @@ function applyInner(ctx) {
     const selection = variant
       ? { ...variant.selection, sections: effectiveSectionOverrides(state, scopeAp) }
       : null;
+    const nativeByName = new Map(
+      native
+        .filter((section) => section && typeof section.name === "string")
+        .map((section) => [section.name, section]),
+    );
     const projected = projectSelection({
       native: native.map((s) => ({ name: s.name, text: typeof s.text === "string" ? s.text : "" })),
       selection,
     });
     const rows = projected.plan
       .filter((row) => row.mode !== "stale" && row.mode !== "pending")
-      .map((row) => ({ name: row.name, text: typeof row.text === "string" ? row.text : "", mode: row.mode }));
+      .map((row) => {
+        let text = typeof row.text === "string" ? row.text : "";
+        if (row.mode === "edited" && nativeByName.get(row.name)?.interpolate !== false) {
+          text = escapeTemplateBraces(text);
+        }
+        return { name: row.name, text, mode: row.mode };
+      });
 
     const anchors = variant && variant.anchors && typeof variant.anchors === "object" ? variant.anchors : {};
     const prompts = promptsForAgentPreset(variant ? variant.prompts : [], scopeAp)
@@ -1196,6 +1275,7 @@ function applyInner(ctx) {
                   name: s.name,
                   index,
                   text: typeof s.text === "string" ? s.text : "",
+                  ...(typeof s.interpolate === "boolean" ? { interpolate: s.interpolate } : {}),
                 })),
               };
             }

@@ -15,7 +15,14 @@ export async function listSectionsForAgent({ agent, readOriginal, selfPrefix, se
 
   let assembly;
   try {
-    assembly = await sp.assemble({ agent, scope: agent, [readOriginal]: true });
+    // 跟 DSH 真实装配（assembleContextFor）保持一致：带 session 和 agent，
+    // 否则依赖 context.session 的其它插件段落会拿到 undefined 或空文本。
+    assembly = await sp.assemble({
+      agent,
+      session: agent.session,
+      scope: agent,
+      [readOriginal]: true,
+    });
   } catch (err) {
     return { outcome: "assemble-threw", error: `组装失败：${err?.message ?? String(err)}`, sections: [] };
   }
@@ -32,6 +39,7 @@ export async function listSectionsForAgent({ agent, readOriginal, selfPrefix, se
       name: s.name,
       index,
       text: typeof s.text === "string" ? s.text : "",
+      ...(typeof s.interpolate === "boolean" ? { interpolate: s.interpolate } : {}),
     }));
   return { outcome: "ok", agentId: sessionIdOf(agent), sections };
 }

@@ -91,6 +91,26 @@ test("变体：isEmpty 要算上所有变体（新建空预设不算空）", () 
   assert.equal(presets.isPresetEmpty(onlyVariant), false);
 });
 
+test("会话分配：session- 前缀/大小写不同也能匹配；坏分配不回落全局", () => {
+  const table = { P: presets.capturePreset({ name: "P", prompts: ["a"] }) };
+  const hit = presets.presetForSession({
+    sessionId: "session-ABC",
+    assignments: { abc: "P" },
+    global: { enabled: true, presetId: "P" },
+    presets: table,
+  });
+  assert.equal(hit.id, "P");
+  assert.equal(hit.source, "session");
+  const broken = presets.presetForSession({
+    sessionId: "abc",
+    assignments: { abc: "已删除" },
+    global: { enabled: true, presetId: "P" },
+    presets: table,
+  });
+  assert.equal(broken.source, "none", "显式指向坏预设不能悄悄改用全局");
+  assert.equal(broken.id, null);
+});
+
 // ── 2. /presets 路由 ───────────────────────────────────────────────────────
 function makeStore(initial) {
   const state = {
@@ -1019,6 +1039,163 @@ await testAsync("状态路由：GET /state 带上当前 toolEnabled", async () =
   const res = await handleState(new Request(url), url, deps);
   assert.equal(res.status, 200);
   assert.equal(res.body.toolEnabled, true);
+});
+
+await testAsync("状态路由：POST /state {enabled} 写回 global.enabled 并同步注入器", async () => {
+  const calls = [];
+  let synced = 0;
+  const deps = {
+    STATE_PATH: "/api/system-prompt-manager/state",
+    GLOBAL_PATH: "/api/system-prompt-manager/global",
+    ctx: {},
+    injectorOf: () => null,
+    readState: () => ({
+      global: { enabled: true, presetId: "P" },
+      toolEnabled: false,
+    }),
+    writeState: (p) => {
+      calls.push(p);
+      return true;
+    },
+    libraryList: () => [],
+    CATEGORIES: [],
+    presetSignature: () => "",
+    presetLabel: () => "",
+    publicDiag: () => ({}),
+    diag: {},
+    jsonOf,
+    syncInjector: () => {
+      synced += 1;
+    },
+    CATALOG_PATH: "",
+    variantOf: () => null,
+    isPresetEmpty: () => false,
+    getNotices: () => [],
+    agentPresets: { list: async () => [] },
+  };
+  const url = new URL("http://x/api/system-prompt-manager/state");
+  const res = await handleState(
+    new Request(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: false }),
+    }),
+    url,
+    deps,
+  );
+  assert.equal(res.status, 200);
+  assert.equal(res.body.enabled, false);
+  assert.deepEqual(calls, [{ global: { enabled: false, presetId: "P" } }]);
+  assert.equal(synced, 1);
+});
+
+test("提示词库：正文保持原文，注入时才转义未知模板变量", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pm-escape-"));
+  const promptsDir = path.join(dir, "nested", "prompts");
+  const catalog = path.join(promptsDir, "catalog.json");
+  try {
+    const libmod = await import(new URL("scripts/lib/prompt-library.mjs", PLUGIN));
+    const store = libmod.createPromptStore({ catalogPath: catalog, baseDir: promptsDir });
+    // 新目录（父目录都不存在）也能保存：存盘自动建目录
+    assert.equal(
+      store.save({ id: "braces", name: "B", mode: "append", text: "示例 {{foo}} / {{model}}" }).ok,
+      true,
+    );
+    const library = libmod.createPromptLibrary({ catalogPath: catalog, baseDir: promptsDir });
+    assert.equal(library.resolve("braces").text, "示例 {{foo}} / {{model}}", "读出来必须是原文");
+
+    const merged = libmod.mergePromptsIntoSections(
+      [{ name: "n", text: "N" }],
+      [{ id: "braces", text: library.resolve("braces").text, after: "__end__" }],
+    );
+    assert.equal(merged[1].text, "示例 { {foo}} / {{model}}", "注入时只转义未注册的变量");
+    assert.equal(libmod.escapeTemplateBraces("{{cwd}}"), "{ {cwd}}", "cwd 并未注册，不能原样留着炸装配");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("提示词库：catalog 损坏时先备份再写入，不静默覆盖", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pm-badcat-"));
+  const catalog = path.join(dir, "catalog.json");
+  try {
+    fs.writeFileSync(catalog, "{坏掉的 json", "utf8");
+    const libmod = await import(new URL("scripts/lib/prompt-library.mjs", PLUGIN));
+    const store = libmod.createPromptStore({ catalogPath: catalog, baseDir: dir });
+    const saved = store.save({ id: "ok", name: "OK", mode: "append", text: "正文" });
+    assert.equal(saved.ok, true);
+    const backups = fs.readdirSync(dir).filter((f) => f.includes(".bak-") && f.endsWith("-corrupt.json"));
+    assert.equal(backups.length, 1, "坏 catalog 必须留一份备份");
+    assert.equal(fs.readFileSync(path.join(dir, backups[0]), "utf8"), "{坏掉的 json");
+    const raw = JSON.parse(fs.readFileSync(catalog, "utf8"));
+    assert.deepEqual(raw.prompts.map((p) => p.id), ["ok"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("会话预览：改写增量算得出来，complete 段落里的个人提示词也算自加", async () => {
+  const { previewSession } = await import(new URL("scripts/lib/session-preview.mjs", PLUGIN));
+  const calls = [];
+  const prompt = { id: "p1", name: "P1", text: "提示词正文", mode: "append", order: 1 };
+  const agent = {
+    id: "s1",
+    session: { id: "s1" },
+    ctx: {
+      systemPrompt: {
+        async assemble(context = {}) {
+          calls.push(context);
+          const original = Object.getOwnPropertySymbols(context).some(
+            (sym) => String(sym).includes("read-original") && context[sym] === true,
+          );
+          if (original) {
+            return {
+              sections: [
+                { name: "deployment:persona-prefix", order: 0, text: "原生人设", complete: true },
+              ],
+            };
+          }
+          return {
+            sections: [
+              {
+                name: "deployment:persona-prefix",
+                order: 0,
+                text: "改写\n\n提示词正文",
+                complete: true,
+              },
+            ],
+          };
+        },
+      },
+    },
+  };
+  const result = await previewSession({
+    sessionId: "s1",
+    findAgent: () => agent,
+    resolvePrompt: (id) => (id === "p1" ? prompt : undefined),
+    resolvedIds: () => ["p1"],
+    sourceOf: () => "default",
+    getSectionOverrides: () => ({
+      listed: ["deployment:persona-prefix"],
+      excluded: [],
+      sections: {
+        "deployment:persona-prefix": { text: "改写", original: "原生人设", action: "replace" },
+      },
+      prompts: ["p1"],
+      anchors: {},
+    }),
+  });
+  assert.equal(result.outcome, "ok");
+  assert.equal(result.overridesDeltaCount, 1);
+  assert.equal(result.overridesDeltaTokens, 2 - 4, "改写 2 字 vs 原生人设 4 字");
+  assert.equal(result.oursSectionCount, 1, "合并进 complete 的个人提示词要算自加");
+  assert.equal(calls.every((c) => c.session === agent.session && c.agent === agent), true);
 });
 
 console.log(`\n${passed} 项通过${process.exitCode ? "（有失败）" : ""}`);

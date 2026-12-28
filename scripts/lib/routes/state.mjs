@@ -50,7 +50,14 @@ if (path === STATE_PATH && request.method === "POST") {
     return jsonOf({ error: "缺少 enabled 字段" }, 400);
   }
   const next = body.enabled !== false;
-  writeState({ enabled: next });
+  const before = readState();
+  const wrote = writeState({
+    global: { ...(before?.global ?? { enabled: false, presetId: null }), enabled: next },
+  });
+  if (wrote === false) {
+    return jsonOf({ ok: false, error: "写入状态文件失败" }, 500);
+  }
+  if (typeof syncInjector === "function") syncInjector(ctx);
   diag.lastToggle = next ? "enabled" : "disabled";
   return jsonOf({ ok: true, enabled: next, note: next ? "已启用你的提示词配置" : "已切回 dsh 原始提示词" });
 }
@@ -154,4 +161,3 @@ if (path === STATE_PATH && request.method === "GET") {
 
   return null;
 }
-

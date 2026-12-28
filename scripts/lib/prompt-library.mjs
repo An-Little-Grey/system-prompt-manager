@@ -25,8 +25,16 @@
 //   给人看的组织维度，和「给机器看的插入位置」（order）分开，但**新建时会带出建议 order**。
 //   内置五类，也可以自己写任意字符串（自由分类不会带出建议 order）。
 
-import { readFileSync, writeFileSync, unlinkSync, existsSync } from "node:fs";
-import { join, resolve, relative, isAbsolute } from "node:path";
+import {
+  readFileSync,
+  writeFileSync,
+  unlinkSync,
+  existsSync,
+  mkdirSync,
+  renameSync,
+  copyFileSync,
+} from "node:fs";
+import { join, resolve, relative, isAbsolute, dirname } from "node:path";
 
 // 个人提示词的注入位置：**一个连续的块，排在所有原生段落之后**。
 //
@@ -121,9 +129,47 @@ export function suggestedOrder(category) {
 }
 
 /**
- * 转义提示词里的连续花括号，避免 DSH 的模板插值引擎把非内置变量当成引用而抛错。
- * 内置变量只有 cwd / model / provider 三个。
+ * DSH 0.4 实际注册的提示词变量只有 model / provider（见 dsh-agent-loop）。
+ * 其余 `{{...}}` 都会被 dsh-system-prompt 的严格插值判为 unknown/malformed，
+ * 直接让整次装配抛错 —— 用户提示词或段落改写里随手写个 JSON/模板示例就会中招。
+ *
+ * 所以注入前把未知的 `{{` 转义成 `{ {`，只保留真正能解析的两个变量。
+ * （之前这里还保留了 cwd；DSH 0.4 并没有注册它，留着反而会炸。）
  */
+export const TEMPLATE_VARIABLES = ["model", "provider"];
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function escapeTemplateBraces(text, allowed = TEMPLATE_VARIABLES) {
+  const names = (Array.isArray(allowed) ? allowed : []).filter(
+    (name) => typeof name === "string" && name,
+  );
+  const keep = names.length
+    ? new RegExp(`^\\{\\{(?:${names.map(escapeRegExp).join("|")})\\}\\}`)
+    : null;
+  const source = String(text ?? "");
+  let out = "";
+  let index = 0;
+  while (index < source.length) {
+    const open = source.indexOf("{{", index);
+    if (open < 0) {
+      out += source.slice(index);
+      break;
+    }
+    out += source.slice(index, open);
+    const match = keep ? keep.exec(source.slice(open)) : null;
+    if (match) {
+      out += match[0];
+      index = open + match[0].length;
+      continue;
+    }
+    out += "{ {";
+    index = open + 2;
+  }
+  return out;
+}
 /**
  * 把个人提示词按锚点插进已排好序的段落列表。
  *
@@ -141,15 +187,20 @@ export function suggestedOrder(category) {
  * @param {Array<{id: string, text: string, after?: string}>} prompts
  * @returns {Array<{name: string, text: string}>}
  */
-export function mergePromptsIntoSections(sections, prompts) {
+export function mergePromptsIntoSections(sections, prompts, options = {}) {
   const list = Array.isArray(sections) ? sections.slice() : [];
+  const escape = options?.escape !== false;
   const start = [];
   const end = [];
   const byAnchor = new Map();
   for (const p of Array.isArray(prompts) ? prompts : []) {
     if (!p || typeof p.id !== "string" || typeof p.text !== "string" || !p.text) continue;
     const anchor = typeof p.after === "string" && p.after ? p.after : "__end__";
-    const section = { name: `system-prompt-manager:${p.id}`, text: p.text, __prompt: true };
+    const section = {
+      name: `system-prompt-manager:${p.id}`,
+      text: escape ? escapeTemplateBraces(p.text) : p.text,
+      __prompt: true,
+    };
     if (anchor === "__start__") start.push(section);
     else if (anchor === "__end__") end.push(section);
     else {
@@ -224,10 +275,6 @@ function assignPromptOrders(sections) {
     i = j;
   }
   return out;
-}
-
-export function escapeTemplateBraces(text) {
-  return String(text ?? "").replace(/\{\{(?!(?:cwd|model|provider)\}\})/g, "{ {");
 }
 
 /** 校验并规范化一条目录条目。返回 { entry } 或 { error }。 */
@@ -313,9 +360,22 @@ export function createPromptLibrary({ catalogPath, baseDir }) {
   function reload() {
     prompts = new Map();
     errors = [];
+    let rawText;
+    try {
+      rawText = readFileSync(catalogPath, "utf8").replace(/^\uFEFF/, "");
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        // 全新安装（或用户还没建过库）：空库不是错误，别在设置页顶一条红字。
+        loadedAt = Date.now();
+        return { count: 0, errors };
+      }
+      errors.push(`读取 ${catalogPath} 失败：${err?.message ?? String(err)}`);
+      loadedAt = Date.now();
+      return { count: 0, errors };
+    }
     let raw;
     try {
-      raw = JSON.parse(readFileSync(catalogPath, "utf8"));
+      raw = JSON.parse(rawText);
     } catch (err) {
       errors.push(`读取 ${catalogPath} 失败：${err?.message ?? String(err)}`);
       loadedAt = Date.now();
@@ -341,7 +401,10 @@ export function createPromptLibrary({ catalogPath, baseDir }) {
       // 文本在这里一次性读入并缓存；文件缺失只影响这一条，不影响其他条目
       let text = "";
       try {
-        text = escapeTemplateBraces(readTextOf(entry));
+        // ⚠️ 这里保持**原文**：转义只发生在注入/预览时。
+        // 以前在加载时转义，导致编辑器把 `{{x}}` 显示成 `{ {x}}`，导出/导入
+        // 也会把改过的文本当成原文带出去。
+        text = readTextOf(entry);
       } catch (err) {
         errors.push(`提示词「${entry.id}」读正文失败：${err?.message ?? String(err)}`);
         return;
@@ -394,6 +457,8 @@ export function createPromptLibrary({ catalogPath, baseDir }) {
 //      条目按原顺序保留，新条目插在最前（v0.9.1 起：新建后容易找到）。
 
 const ID_RE = /^[a-z0-9][a-z0-9._-]*$/i;
+/** 提示词 id 的合法形态（导入外部数据时也按这个校验）。 */
+export const PROMPT_ID_RE = ID_RE;
 
 /** Agent 预设 id → 可安全放进提示词 id 的后缀。 */
 function ownerSlug(owner) {
@@ -410,13 +475,47 @@ function uniquePromptId(base, entries) {
   return id;
 }
 
-/** 读原始 catalog.json（不做校验），返回 { root, entries }。 */
+/**
+ * 读原始 catalog.json（不做校验），返回 { root, entries, problem? }。
+ * `problem` 非空表示文件存在但内容/形态不合法 —— 写路径会先备份它。
+ */
 function readRawCatalogAt(catalogPath) {
   try {
-    const root = JSON.parse(readFileSync(catalogPath, "utf8"));
-    return { root, entries: Array.isArray(root?.prompts) ? root.prompts : [] };
-  } catch {
-    return { root: { version: 1, prompts: [] }, entries: [] };
+    const rawText = readFileSync(catalogPath, "utf8").replace(/^\uFEFF/, "");
+    let root;
+    try {
+      root = JSON.parse(rawText);
+    } catch (err) {
+      return {
+        root: { version: 1, prompts: [] },
+        entries: [],
+        problem: `catalog.json 不是合法 JSON：${err?.message ?? String(err)}`,
+      };
+    }
+    if (!root || typeof root !== "object" || Array.isArray(root)) {
+      return {
+        root: { version: 1, prompts: [] },
+        entries: [],
+        problem: "catalog.json 顶层不是对象",
+      };
+    }
+    if (root.prompts !== undefined && !Array.isArray(root.prompts)) {
+      return {
+        root: { version: 1, prompts: [] },
+        entries: [],
+        problem: "catalog.json 的 prompts 不是数组",
+      };
+    }
+    return { root, entries: Array.isArray(root.prompts) ? root.prompts : [] };
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      return { root: { version: 1, prompts: [] }, entries: [] };
+    }
+    return {
+      root: { version: 1, prompts: [] },
+      entries: [],
+      problem: `读取 catalog.json 失败：${err?.message ?? String(err)}`,
+    };
   }
 }
 
@@ -436,12 +535,65 @@ function safeJoin(baseDir, relPath, what) {
  * @param {string} options.baseDir    prompts/ 的绝对路径
  */
 export function createPromptStore({ catalogPath, baseDir }) {
+  const backedUp = new Set();
+
+  /** 写文件：先写同目录临时文件再 rename，避免半截内容被读到。 */
+  function writeAtomic(file, text) {
+    mkdirSync(dirname(file), { recursive: true });
+    const tmp = `${file}.tmp`;
+    try {
+      writeFileSync(tmp, text, "utf8");
+      renameSync(tmp, file);
+    } catch (err) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        /* 清不掉就算了 */
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * 读 catalog 供写入用。文件坏了（不是 JSON / 顶层不是对象 / prompts 不是数组）时
+   * 先把原文件备份成 `.bak-<时间>-corrupt.json`，再按空库继续 —— 绝不静默覆盖。
+   */
+  function readCatalogForWrite() {
+    const read = readRawCatalogAt(catalogPath);
+    if (!read.problem) {
+      const root = read.root;
+      if (!Array.isArray(root.prompts)) root.prompts = [];
+      return { root, entries: root.prompts };
+    }
+    let backup = null;
+    if (existsSync(catalogPath) && !backedUp.has(catalogPath)) {
+      backedUp.add(catalogPath);
+      try {
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        backup = `${catalogPath}.bak-${stamp}-corrupt.json`;
+        copyFileSync(catalogPath, backup);
+      } catch {
+        backup = null;
+      }
+    }
+    try {
+      console.warn(
+        `[system-prompt-manager] ${read.problem}` +
+          (backup ? `，原文件已备份到 ${backup}` : "，原文件备份失败") +
+          "；按空库继续写入。",
+      );
+    } catch {
+      /* 没有 console 就算了 */
+    }
+    return { root: { version: 1, prompts: [] }, entries: [] };
+  }
+
   function readRawCatalog() {
     return readRawCatalogAt(catalogPath);
   }
 
   function writeCatalog(root) {
-    writeFileSync(catalogPath, JSON.stringify(root, null, 2) + "\n", "utf8");
+    writeAtomic(catalogPath, JSON.stringify(root, null, 2) + "\n");
   }
 
   return {
@@ -470,7 +622,7 @@ export function createPromptStore({ catalogPath, baseDir }) {
       if (!Number.isFinite(order)) order = DEFAULT_ORDER;
       const text = typeof input?.text === "string" ? input.text : "";
 
-      const { root, entries } = readRawCatalog();
+      const { root, entries } = readCatalogForWrite();
       const idx = entries.findIndex((e) => e && e.id === id);
       const prevEntry = idx >= 0 ? entries[idx] : null;
       const prevOwner =
@@ -507,16 +659,22 @@ export function createPromptStore({ catalogPath, baseDir }) {
       };
       if (requestedOwner) entry.agentPreset = requestedOwner;
       const explicitAfter = typeof input?.after === "string" && input.after;
+      // 跨作用域复制出来的专用条目要沿用原条目的插入位置 —— 否则在 Agent
+      // 预设下改一下共享提示词，副本会突然跑到最末尾。
+      const afterSource = clonedFrom ? prevEntry : targetPrev;
       const after = explicitAfter
         ? explicitAfter
-        : targetPrev && typeof targetPrev.after === "string" && targetPrev.after
-          ? targetPrev.after
+        : afterSource && typeof afterSource.after === "string" && afterSource.after
+          ? afterSource.after
           : created && clonedFrom === null
             ? // v0.9.1：新建提示词默认放最前（在其他提示词前），
               // 而不是 __end__ 沉到列表最底部找不到。
               "__start__"
             : "__end__";
       entry.after = after;
+      let writtenFile = null;
+      let oldFileText = null;
+      let oldFileExisted = false;
       if (mode !== "none") {
         let fileAbs;
         try {
@@ -524,8 +682,17 @@ export function createPromptStore({ catalogPath, baseDir }) {
         } catch (err) {
           return { ok: false, error: err.message };
         }
+        if (existsSync(fileAbs)) {
+          oldFileExisted = true;
+          try {
+            oldFileText = readFileSync(fileAbs, "utf8");
+          } catch {
+            oldFileText = null;
+          }
+        }
         try {
-          writeFileSync(fileAbs, text, "utf8");
+          writeAtomic(fileAbs, text);
+          writtenFile = fileAbs;
         } catch (err) {
           return { ok: false, error: `写正文文件失败：${err?.message ?? String(err)}` };
         }
@@ -556,6 +723,15 @@ export function createPromptStore({ catalogPath, baseDir }) {
       try {
         writeCatalog(root);
       } catch (err) {
+        // catalog 没写进去：把刚写的正文文件回滚，避免盘上留下对不上的文件。
+        if (writtenFile) {
+          try {
+            if (created && !oldFileExisted) unlinkSync(writtenFile);
+            else if (oldFileExisted && oldFileText !== null) writeAtomic(writtenFile, oldFileText);
+          } catch {
+            /* 回滚尽力而为 */
+          }
+        }
         return { ok: false, error: `写 catalog.json 失败：${err?.message ?? String(err)}` };
       }
       return {
@@ -568,17 +744,101 @@ export function createPromptStore({ catalogPath, baseDir }) {
     },
 
     /**
+     * 一次创建多条（Markdown 导入用）。
+     *
+     * 逐条调用 save() 会每写一条就重写一遍 catalog.json（O(n²)），大包会很慢。
+     * 这里读一次目录、写完全部正文文件、最后只写一次 catalog；中途失败会把
+     * 已创建的文件删掉，不留下半截导入。
+     */
+    saveMany(inputs) {
+      if (!Array.isArray(inputs)) return { ok: false, error: "inputs 必须是数组" };
+      const { root, entries } = readCatalogForWrite();
+      const used = new Set(entries.map((entry) => entry && entry.id));
+      const pending = [];
+      const createdFiles = [];
+      for (const input of inputs) {
+        const id = typeof input?.id === "string" ? input.id.trim() : "";
+        if (!id) return { ok: false, error: "id 不能为空" };
+        if (!ID_RE.test(id)) {
+          return { ok: false, error: `id 非法（只允许字母数字 . _ -）：${id}` };
+        }
+        if (used.has(id)) return { ok: false, error: `提示词 id 重复：${id}` };
+        used.add(id);
+        const mode = MODES.includes(input?.mode) ? input.mode : null;
+        if (!mode) return { ok: false, error: `mode 非法：${JSON.stringify(input?.mode)}` };
+        const name =
+          typeof input?.name === "string" && input.name.trim() ? input.name.trim() : id;
+        const description = typeof input?.description === "string" ? input.description : "";
+        const text = typeof input?.text === "string" ? input.text : "";
+        const explicitAfter = typeof input?.after === "string" && input.after;
+        const entry = {
+          id,
+          name,
+          description,
+          mode,
+          after: explicitAfter || "__start__",
+        };
+        if (typeof input?.agentPreset === "string" && input.agentPreset.trim()) {
+          entry.agentPreset = input.agentPreset.trim();
+        }
+        pending.push({ entry, text });
+      }
+      try {
+        for (const item of pending) {
+          if (item.entry.mode === "none") continue;
+          const fileAbs = safeJoin(baseDir, `${item.entry.id}.md`, "正文文件");
+          writeAtomic(fileAbs, item.text);
+          item.entry.file = `${item.entry.id}.md`;
+          createdFiles.push(fileAbs);
+        }
+      } catch (err) {
+        for (const file of createdFiles) {
+          try {
+            unlinkSync(file);
+          } catch {
+            /* 忽略 */
+          }
+        }
+        return { ok: false, error: `写正文文件失败：${err?.message ?? String(err)}` };
+      }
+      for (const item of pending) entries.push(item.entry);
+      root.prompts = entries;
+      if (!root.version) root.version = 1;
+      try {
+        writeCatalog(root);
+      } catch (err) {
+        for (const file of createdFiles) {
+          try {
+            unlinkSync(file);
+          } catch {
+            /* 忽略 */
+          }
+        }
+        return { ok: false, error: `写 catalog.json 失败：${err?.message ?? String(err)}` };
+      }
+      return { ok: true, ids: pending.map((item) => item.entry.id) };
+    },
+
+    /**
      * 删除一条。正文文件是它自己管的话一并删掉。
      * @returns {{ok: true, id: string, fileRemoved: boolean}|{ok: false, error: string}}
      */
     remove(id) {
       if (typeof id !== "string" || !id) return { ok: false, error: "id 不能为空" };
-      const { root, entries } = readRawCatalog();
+      const { root, entries } = readCatalogForWrite();
       const idx = entries.findIndex((e) => e && e.id === id);
       if (idx < 0) return { ok: false, error: `目录里没有 id=${id}` };
       const entry = entries[idx];
 
+      entries.splice(idx, 1);
+      root.prompts = entries;
+      try {
+        writeCatalog(root);
+      } catch (err) {
+        return { ok: false, error: `写 catalog.json 失败：${err?.message ?? String(err)}` };
+      }
       let fileRemoved = false;
+      let fileError = null;
       if (entry && typeof entry.file === "string" && entry.file) {
         try {
           const abs = safeJoin(baseDir, entry.file, "正文文件");
@@ -587,18 +847,17 @@ export function createPromptStore({ catalogPath, baseDir }) {
             fileRemoved = true;
           }
         } catch (err) {
-          // 文件删不掉不该阻断条目删除，但要如实报告
-          return { ok: false, error: `删除正文文件失败：${err?.message ?? String(err)}` };
+          // 条目已经从目录移除；正文文件删不掉只留下孤儿文件，不影响配置，
+          // 但要如实报告原因。
+          fileError = err?.message ?? String(err);
         }
       }
-      entries.splice(idx, 1);
-      root.prompts = entries;
-      try {
-        writeCatalog(root);
-      } catch (err) {
-        return { ok: false, error: `写 catalog.json 失败：${err?.message ?? String(err)}` };
-      }
-      return { ok: true, id, fileRemoved };
+      return {
+        ok: true,
+        id,
+        fileRemoved,
+        ...(fileError ? { warning: `条目已删除，但正文文件没删掉：${fileError}` } : {}),
+      };
     },
 
     /**
@@ -612,7 +871,7 @@ export function createPromptStore({ catalogPath, baseDir }) {
       const hasAfter = typeof input?.after === "string" && input.after;
       const after = hasAfter ? input.after : null;
       if (!id) return { ok: false, error: "id 不能为空" };
-      const { root, entries } = readRawCatalog();
+      const { root, entries } = readCatalogForWrite();
       const idx = entries.findIndex((e) => e && e.id === id);
       if (idx < 0) return { ok: false, error: `目录里没有 id=${id}` };
       if (after) entries[idx] = { ...entries[idx], after };
@@ -653,7 +912,7 @@ export function createPromptStore({ catalogPath, baseDir }) {
         ? ids.filter((id) => typeof id === "string" && id)
         : [];
       if (wanted.length === 0) return { ok: false, error: "ids 不能为空" };
-      const { root, entries } = readRawCatalog();
+      const { root, entries } = readCatalogForWrite();
       const byId = new Map(entries.map((e) => [e && e.id, e]));
       const next = [];
       for (const id of wanted) {

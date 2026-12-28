@@ -14,6 +14,7 @@
 // 机制依据见 docs/section-overrides-design.md。
 
 import { createHash } from "node:crypto";
+import { isSafeKey, safeEntries, setOwnKey } from "./safe-keys.mjs";
 
 /** 覆盖动作。 */
 export const OVERRIDE_ACTIONS = ["replace", "disable"];
@@ -59,10 +60,9 @@ export function normalizeOverride(raw) {
 export function normalizeOverrides(raw) {
   const out = {};
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
-  for (const [name, value] of Object.entries(raw)) {
-    if (typeof name !== "string" || name.length === 0) continue;
+  for (const [name, value] of safeEntries(raw)) {
     const norm = normalizeOverride(value);
-    if (norm !== null) out[name] = norm;
+    if (norm !== null) setOwnKey(out, name, norm);
   }
   return out;
 }
@@ -76,10 +76,9 @@ export function normalizeOverrides(raw) {
 export function normalizeOverrideTables(raw) {
   const out = {};
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
-  for (const [agentPreset, table] of Object.entries(raw)) {
-    if (typeof agentPreset !== "string" || !agentPreset) continue;
+  for (const [agentPreset, table] of safeEntries(raw)) {
     if (!table || typeof table !== "object" || Array.isArray(table)) continue;
-    out[agentPreset] = normalizeOverrides(table);
+    setOwnKey(out, agentPreset, normalizeOverrides(table));
   }
   return out;
 }
@@ -91,7 +90,7 @@ export function normalizeOverrideTables(raw) {
  * 这就是非通用预设第一次编辑时的「复制通用 → 独立」语义。
  */
 export function effectiveSectionOverrides(state, agentPreset) {
-  const ap = typeof agentPreset === "string" && agentPreset ? agentPreset : null;
+  const ap = isSafeKey(agentPreset) ? agentPreset : null;
   const scoped = ap ? state?.sectionOverridesByAgentPreset?.[ap] : null;
   if (scoped && typeof scoped === "object" && !Array.isArray(scoped)) {
     return normalizeOverrides(scoped);
@@ -106,7 +105,7 @@ export function effectiveSectionOverrides(state, agentPreset) {
  * 复制后即使只删一条，也会留下独立表，从而不会又落回通用的旧改写。
  */
 export function writableSectionOverrides(state, agentPreset) {
-  const ap = typeof agentPreset === "string" && agentPreset ? agentPreset : null;
+  const ap = isSafeKey(agentPreset) ? agentPreset : null;
   if (!ap) return normalizeOverrides(state?.sectionOverrides);
   const scoped = state?.sectionOverridesByAgentPreset?.[ap];
   if (scoped && typeof scoped === "object" && !Array.isArray(scoped)) {

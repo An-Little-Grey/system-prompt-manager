@@ -78,6 +78,7 @@
 // 变体里只存「哪些改写 tag 勾着」和「哪些原生段不要」。
 
 import { normalizeSelection } from "./prompt-selection.mjs";
+import { isSafeKey, setOwnKey, safeEntries } from "./safe-keys.mjs";
 
 /** 预设 id 的最大长度（存进 JSON 的键，别太长）。 */
 const MAX_ID = 60;
@@ -89,10 +90,9 @@ const MAX_AGENT_PRESET_ID = 80;
 function normalizeAnchors(raw) {
   const out = {};
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
-  for (const [id, after] of Object.entries(raw)) {
-    if (typeof id !== "string" || !id) continue;
+  for (const [id, after] of safeEntries(raw)) {
     if (typeof after !== "string" || !after) continue;
-    out[id] = after;
+    setOwnKey(out, id, after);
   }
   return out;
 }
@@ -114,11 +114,10 @@ function normalizeVariant(raw) {
 export function normalizeByAgentPreset(raw) {
   const out = {};
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
-  for (const [id, value] of Object.entries(raw)) {
-    if (typeof id !== "string" || !id) continue;
+  for (const [id, value] of safeEntries(raw)) {
     if (id.length > MAX_AGENT_PRESET_ID) continue;
     if (!value || typeof value !== "object" || Array.isArray(value)) continue;
-    out[id] = normalizeVariant(value);
+    setOwnKey(out, id, normalizeVariant(value));
   }
   return out;
 }
@@ -135,19 +134,22 @@ export function variantOf(preset, agentPresetId) {
   const p = preset && typeof preset === "object" ? preset : {};
   const ap = typeof agentPresetId === "string" && agentPresetId ? agentPresetId : null;
   const table = p.byAgentPreset && typeof p.byAgentPreset === "object" ? p.byAgentPreset : {};
-  if (ap && table[ap]) {
+  if (ap && isSafeKey(ap) && table[ap] && typeof table[ap] === "object") {
+    const normalized = normalizeVariant(table[ap]);
     return {
       agentPreset: ap,
-      prompts: [...table[ap].prompts],
-      selection: normalizeSelection(table[ap].selection),
-      anchors: normalizeAnchors(table[ap].anchors),
+      prompts: normalized.prompts,
+      selection: normalized.selection,
+      anchors: normalized.anchors,
       own: true,
     };
   }
   return {
     agentPreset: ap,
-    prompts: Array.isArray(p.prompts) ? [...p.prompts] : [],
-    selection: normalizeSelection(p.selection),
+    prompts: Array.isArray(p.prompts)
+      ? [...new Set(p.prompts.filter((x) => typeof x === "string" && x))]
+      : [],
+    selection: normalizeSelection(p.selection ?? selectionFromLegacySections(p.sections)),
     anchors: normalizeAnchors(p.anchors),
     own: ap === null,
   };
@@ -181,6 +183,9 @@ export function setVariant(preset, agentPresetId, content) {
     note: "",
   };
   const ap = typeof agentPresetId === "string" && agentPresetId ? agentPresetId : null;
+  if (ap && (!isSafeKey(ap) || ap.length > MAX_AGENT_PRESET_ID)) {
+    throw new Error(`Agent 预设 id 不合法：${JSON.stringify(agentPresetId)}`);
+  }
   const prior = ap ? variantOf(base, ap) : { prompts: next.prompts, selection: next.selection, anchors: next.anchors };
   const merged = normalizeVariant({
     prompts: content && "prompts" in content ? content.prompts : prior.prompts,
@@ -216,6 +221,13 @@ export function removeVariant(preset, agentPresetId) {
  */
 export function replacePromptInVariant(preset, agentPresetId, fromId, toId) {
   if (!fromId || !toId || fromId === toId) return preset;
+  if (
+    typeof agentPresetId === "string" &&
+    agentPresetId &&
+    (!isSafeKey(agentPresetId) || agentPresetId.length > MAX_AGENT_PRESET_ID)
+  ) {
+    return preset;
+  }
   const variant = variantOf(preset, agentPresetId);
   if (!variant.prompts.includes(fromId)) return preset;
   const prompts = [...new Set(variant.prompts.map((id) => (id === fromId ? toId : id)))];
@@ -348,10 +360,9 @@ export function normalizePreset(raw) {
 export function normalizePresets(raw) {
   const out = {};
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
-  for (const [id, value] of Object.entries(raw)) {
-    if (typeof id !== "string" || !id) continue;
+  for (const [id, value] of safeEntries(raw)) {
     const norm = normalizePreset(value);
-    if (norm !== null) out[id] = norm;
+    if (norm !== null) setOwnKey(out, id, norm);
   }
   return out;
 }
@@ -521,13 +532,33 @@ export function presetForSession({ sessionId, assignments, global, presets }) {
   const map = assignments && typeof assignments === "object" ? assignments : {};
   const g = global && typeof global === "object" ? global : {};
 
-  const own = Object.prototype.hasOwnProperty.call(map, sessionId) ? map[sessionId] : undefined;
-  if (typeof own === "string" && own && table[own]) {
-    return { id: own, preset: table[own], source: "session" };
+  const lookupKey = (value) => String(value ?? "").replace(/^session-/i, "").toLowerCase();
+  const sameSession = (a, b) => {
+    if (a === b) return true;
+    const ka = lookupKey(a);
+    return ka !== "" && ka === lookupKey(b);
+  };
+  let hasOwn = false;
+  let own;
+  if (Object.prototype.hasOwnProperty.call(map, sessionId)) {
+    hasOwn = true;
+    own = map[sessionId];
+  } else {
+    for (const [key, value] of Object.entries(map)) {
+      if (!sameSession(key, sessionId)) continue;
+      hasOwn = true;
+      own = value;
+      break;
+    }
   }
-  // ⚠️ `own === null`（显式「什么都不挂」）会走到这儿 —— 它**不该**再退回去
-  //    跟随全局。所以只有「这个会话压根没记录」才允许跟随。
-  if (own === null) return { id: null, preset: null, source: "none" };
+  if (hasOwn) {
+    if (typeof own === "string" && own && Object.prototype.hasOwnProperty.call(table, own)) {
+      return { id: own, preset: table[own], source: "session" };
+    }
+    // ⚠️ `own === null`（显式「什么都不挂」）或指向已不存在的预设 ——
+    //    都不该再退回去跟随全局。只有「这个会话压根没记录」才允许跟随。
+    return { id: null, preset: null, source: "none" };
+  }
 
   if (g.enabled === true && typeof g.presetId === "string" && table[g.presetId]) {
     return { id: g.presetId, preset: table[g.presetId], source: "global" };

@@ -64,12 +64,14 @@ function makeHarness({ native, selection, prompts = {} }) {
     native: native.map((s) => ({ ...s })),
     selection,
     prompts,
+    contexts: [],
   };
   const sections = new Map();
   const listeners = [];
 
   const systemPrompt = {
     async assemble(context = {}) {
+      state.contexts.push(context);
       const defs = new Map();
       for (const s of state.native) defs.set(s.name, { ...s });
       for (const [name, def] of sections) defs.set(name, def);
@@ -91,6 +93,7 @@ function makeHarness({ native, selection, prompts = {} }) {
         };
         if (def.complete !== undefined) out.complete = def.complete === true;
         if (def.interpolate !== undefined) out.interpolate = def.interpolate;
+        if (def.retire !== undefined) out.retire = def.retire === true;
         return out;
       };
       const assembly = { sections: defsArr.map(evaluate) };
@@ -440,6 +443,83 @@ await testAsync("新会话按 Agent 预设取变体：chat / standard 各用各�
   });
   assert.equal(out.sections.find((s) => s.name === "tool:bash").text, "standard 改写");
   assert.ok(!out.sections.some((s) => s.text === "聊天专用提示词正文"));
+});
+
+await testAsync("装配上下文：探测与读原文都带上 session 和 agent", async () => {
+  const harness = makeHarness({
+    native: [
+      { name: "deployment:persona-prefix", order: 0, text: "原始人格", complete: true },
+    ],
+    selection: selectionFor("deployment:persona-prefix", "改写人格", "原始人格"),
+  });
+  const injector = makeInjector(harness);
+  await injector.handleAgentCreated(harness.agent);
+  await waitFor(() => injector._internals.completeShadows.has("session-test"));
+  const listed = await injector.listSections("session-test");
+  assert.equal(listed.outcome, "ok");
+  assert.ok(harness.state.contexts.length >= 2);
+  for (const context of harness.state.contexts) {
+    assert.equal(context.agent, harness.agent, "每次自读装配都要带 agent");
+    assert.equal(context.session, harness.agent.session, "每次自读装配都要带 session");
+  }
+});
+
+await testAsync("其它插件的段落：interpolate=false 不转义、retire 通知不被改写复活", async () => {
+  const harness = makeHarness({
+    native: [
+      { name: "tool:bash", order: 10, text: "BASH" },
+      { name: "tool:read", order: 20, text: "READ", interpolate: false },
+      { name: "old:note", order: 30, text: "旧指令已失效", retire: true },
+    ],
+    selection: {
+      listed: ["tool:bash", "tool:read", "old:note"],
+      excluded: [],
+      sections: {
+        "tool:bash": { text: "改写 {{foo}} {{model}}", original: "BASH", action: "replace" },
+        "tool:read": { text: "改写 {{foo}}", original: "READ", action: "replace" },
+        "old:note": { text: "不该出现的复活正文", original: "旧指令已失效", action: "replace" },
+      },
+      known: [],
+      prompts: [],
+      anchors: {},
+    },
+  });
+  const injector = makeInjector(harness);
+  await injector.handleAgentCreated(harness.agent);
+  const out = await harness.agent.ctx.systemPrompt.assemble({
+    agent: harness.agent,
+    scope: harness.agent,
+  });
+  const byName = new Map(out.sections.map((s) => [s.name, s]));
+  assert.equal(byName.get("tool:bash").text, "改写 { {foo}} {{model}}");
+  assert.equal(byName.get("tool:read").text, "改写 {{foo}}", "interpolate=false 的段落不改写模板");
+  assert.equal(byName.get("old:note").text, "旧指令已失效", "retire 通知必须原样保留");
+});
+
+await testAsync("其它插件改了原始人设：refreshShadows 会重新探测并更新遮蔽", async () => {
+  const harness = makeHarness({
+    native: [
+      { name: "deployment:persona-prefix", order: 0, text: "原人设 A", complete: true },
+    ],
+    selection: { listed: [], excluded: [], sections: {}, known: [], prompts: [], anchors: {} },
+  });
+  const injector = makeInjector(harness);
+  await injector.handleAgentCreated(harness.agent);
+  await waitFor(() => injector._internals.completeShadows.has("session-test"));
+  let out = await harness.agent.ctx.systemPrompt.assemble({
+    agent: harness.agent,
+    scope: harness.agent,
+  });
+  assert.equal(out.sections[0].text, "原人设 A");
+
+  harness.state.native[0].text = "原人设 B";
+  assert.equal(injector.refreshShadows(), true);
+  await waitFor(() => injector._internals.completeShadows.has("session-test"));
+  out = await harness.agent.ctx.systemPrompt.assemble({
+    agent: harness.agent,
+    scope: harness.agent,
+  });
+  assert.equal(out.sections[0].text, "原人设 B", "不能继续用缓存的旧原文");
 });
 
 console.log(`\n${passed} 项通过${process.exitCode ? "（有失败）" : ""}`);

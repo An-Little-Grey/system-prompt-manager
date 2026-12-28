@@ -148,7 +148,11 @@ export function createAgentPresetReader({ ctx } = {}) {
       const sections = Array.isArray(assembly?.sections) ? assembly.sections : [];
       return sections
         .filter((s) => s && typeof s.name === "string")
-        .map((s) => ({ name: s.name, text: typeof s.text === "string" ? s.text : "" }));
+        .map((s) => ({
+          name: s.name,
+          text: typeof s.text === "string" ? s.text : "",
+          ...(typeof s.interpolate === "boolean" ? { interpolate: s.interpolate } : {}),
+        }));
     } catch {
       return null;
     } finally {

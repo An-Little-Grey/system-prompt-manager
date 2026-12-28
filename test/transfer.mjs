@@ -94,6 +94,22 @@ function makeLibrary(entries = []) {
       });
       return { ok: true, id: input.id };
     },
+    remove(id) {
+      map.delete(id);
+      return { ok: true, id };
+    },
+    saveMany(inputs) {
+      const ids = [];
+      for (const input of inputs) {
+        const result = this.save(input);
+        if (!result?.ok) {
+          for (const id of ids) this.remove(id);
+          return { ok: false, error: result?.error || "saveMany 失败" };
+        }
+        ids.push(result.id);
+      }
+      return { ok: true, ids };
+    },
   };
 }
 
@@ -550,6 +566,166 @@ await testAsync("路由：坏包返回 400 和可读原因", async () => {
   const res = await post(deps, { action: "import-preview", markdown: "随便一段话" });
   assert.equal(res.status, 400);
   assert.match(res.body.error, /不是 dsh 提示词预设文件/);
+});
+
+await testAsync("解析：容忍 BOM / CRLF / 围栏尾随空格，并跳过前面的其它代码块", () => {
+  const payload = {
+    format: "dsh-prompt-preset",
+    version: 3,
+    dshVersion: null,
+    preset: {
+      name: "P",
+      note: "",
+      selection: { listed: [], excluded: [], sections: {}, known: [] },
+      prompts: [{ id: "a", name: "A", mode: "append", text: "T" }],
+      sectionOverrides: {},
+    },
+  };
+  const json = JSON.stringify(payload, null, 2).replace(/\n/g, "\r\n");
+  const md =
+    "\uFEFF# 说明\r\n\r\n```js\r\nconsole.log(1)\r\n```\r\n\r\n" +
+    "```json dsh-prompt-preset   \r\n" +
+    json +
+    "\r\n```   \r\n";
+  const parsed = transfer.parsePresetBundle(md);
+  assert.equal(parsed.version, 3);
+  assert.equal(parsed.preset.name, "P");
+  assert.equal(parsed.preset.prompts[0].text, "T");
+});
+
+await testAsync("解析：非法 id / 重复 id / 危险键都明确拒绝", () => {
+  const badId = { ...goodPreset, prompts: [{ id: "bad/id", name: "X", mode: "append", text: "T" }] };
+  assert.throws(
+    () => transfer.parsePresetBundle(mdOf({ format: "dsh-prompt-preset", version: 3, preset: badId })),
+    /id 不合法/,
+  );
+  const trimDup = {
+    ...goodPreset,
+    prompts: [
+      { id: "a", name: "A", mode: "append", text: "1" },
+      { id: " a ", name: "A2", mode: "append", text: "2" },
+    ],
+  };
+  assert.throws(
+    () => transfer.parsePresetBundle(mdOf({ format: "dsh-prompt-preset", version: 3, preset: trimDup })),
+    /id 重复/,
+  );
+  const protoScoped = JSON.parse(
+    '{"name":"P","selection":{"listed":[],"excluded":[],"sections":{},"known":[]},"prompts":[],"sectionOverridesByAgentPreset":{"__proto__":{}}}',
+  );
+  assert.throws(
+    () =>
+      transfer.parsePresetBundle(
+        mdOf({ format: "dsh-prompt-preset", version: 3, preset: protoScoped }),
+      ),
+    /不合法/,
+  );
+  const protoSection = JSON.parse(
+    '{"name":"P","selection":{"listed":[],"excluded":[],"sections":{},"known":[]},"prompts":[],"sectionOverrides":{"__proto__":{"text":"x"}}}',
+  );
+  assert.throws(
+    () =>
+      transfer.parsePresetBundle(
+        mdOf({ format: "dsh-prompt-preset", version: 3, preset: protoSection }),
+      ),
+    /不合法/,
+  );
+});
+
+await testAsync("解析：旧的 disable 改写转成 excluded，不留成 replace 正文", () => {
+  const preset = {
+    name: "旧 disable",
+    note: "",
+    selection: {
+      listed: ["tool:bash", "tool:read"],
+      excluded: [],
+      sections: {},
+      known: [],
+    },
+    prompts: [],
+    sectionOverrides: {
+      "tool:bash": { action: "disable", text: "旧正文" },
+      "tool:read": { action: "replace", text: "新正文" },
+    },
+    sectionOverridesByAgentPreset: {
+      chat: { "tool:bash": { action: "disable", text: "聊天里关掉" } },
+    },
+  };
+  const parsed = transfer.parsePresetBundle(
+    mdOf({ format: "dsh-prompt-preset", version: 3, preset }),
+  );
+  assert.deepEqual(parsed.preset.selection.excluded, ["tool:bash"]);
+  assert.deepEqual(parsed.preset.selection.listed, ["tool:read"]);
+  assert.deepEqual(Object.keys(parsed.preset.sectionOverrides), ["tool:read"]);
+  assert.equal(parsed.preset.sectionOverrides["tool:read"].text, "新正文");
+  assert.deepEqual(parsed.preset.sectionOverridesByAgentPreset.chat, {});
+  assert.equal(parsed.preset.byAgentPreset.chat.selection.excluded.includes("tool:bash"), true);
+  assert.equal(parsed.preset.byAgentPreset.chat.selection.listed.includes("tool:bash"), false);
+});
+
+await testAsync("导入：冲突改名避开包内后续 id，两个提示词都保落盘", async () => {
+  const store = makeStore({});
+  const library = makeLibrary([{ id: "a", name: "旧 A", text: "旧正文" }]);
+  const deps = depsOf(store, library);
+  const preset = presets.capturePreset({ name: "冲突不撞名", prompts: ["a", "a-imported"] });
+  const md = transfer.serializePresetBundle({
+    preset,
+    prompts: [
+      { id: "a", name: "新 A", text: "新正文 A" },
+      { id: "a-imported", name: "包里的副本", text: "新正文 B" },
+    ],
+  });
+  const res = await post(deps, { action: "import-commit", markdown: md });
+  assert.equal(res.status, 200);
+  assert.equal(library.map.get("a").text, "旧正文", "原条目不能被覆盖");
+  assert.equal(library.map.get("a-imported").text, "新正文 B");
+  assert.equal(library.map.get("a-imported-2").text, "新正文 A");
+  const ids = store.state.presets[res.body.id].prompts;
+  assert.equal(new Set(ids).size, 2, "预设里的两个引用必须指向不同条目");
+  assert.deepEqual(ids, ["a-imported-2", "a-imported"]);
+});
+
+await testAsync("导入：写入提示词中途失败会回滚已建条目，不留半截库", async () => {
+  const store = makeStore({ presets: { keep: presets.capturePreset({ name: "现有" }) } });
+  const base = makeLibrary([]);
+  let failedOnce = false;
+  const library = {
+    ...base,
+    // 专门走「没有 saveMany 时的逐条保存 + 回滚」路径
+    saveMany: undefined,
+    save(input) {
+      if (input.id === "b" && !failedOnce) {
+        failedOnce = true;
+        return { ok: false, error: "模拟磁盘写入失败" };
+      }
+      return base.save(input);
+    },
+    remove(id) {
+      base.map.delete(id);
+      return { ok: true, id };
+    },
+  };
+  const deps = depsOf(store, library);
+  const res = await post(deps, {
+    action: "import-commit",
+    markdown: bundleMarkdown(),
+  });
+  assert.equal(res.status, 400);
+  assert.equal(library.map.has("a"), false, "先写成功的条目要回滚");
+  assert.equal(library.map.has("b"), false);
+  assert.equal(Object.keys(store.state.presets).length, 1, "不能留下半截预设");
+});
+
+await testAsync("导入：同名预设自动改名，不出现两条同名组合", async () => {
+  const store = makeStore({
+    presets: { p1: presets.capturePreset({ name: "导入的预设" }) },
+  });
+  const deps = depsOf(store, makeLibrary(LIB));
+  const res = await post(deps, { action: "import-commit", markdown: bundleMarkdown() });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.name, "导入的预设（导入）");
+  assert.equal(store.state.presets[res.body.id].name, "导入的预设（导入）");
+  assert.equal(store.state.presets.p1.name, "导入的预设");
 });
 
 console.log(`\n${passed} 项通过`);

@@ -27,6 +27,67 @@
 
 ---
 
+## v0.9.4 — 全面排查：外部数据容错、模板插值、其它插件兼容与装配上下文
+
+这一版是对整条链路的审计修复，重点在**外部数据**（导入的 Markdown / 手改的
+catalog）、**其它插件对系统提示词的修改**、以及之前只在边界上出现的 bug。
+
+**修掉的真 bug**：
+
+- **模板插值炸装配**：DSH 0.4 只注册了 `model` / `provider` 两个提示词变量，
+  但旧代码把未知 `{{...}}` 的转义放在**读取提示词库时**，且还保留了未注册的
+  `cwd`；段落改写正文则完全没转义。用户提示词或段落改写里写个 JSON/模板示例
+  就会让 `assemble()` 抛 unknown/malformed，整个会话跑不动。现在库/状态里始终
+  保存**原文**（编辑器与导出不再被改写成 `{ {`），只在注入与预览时按目标段落的
+  `interpolate` 设置转义未注册变量（`interpolate:false` 的段落保持原样）。
+- **complete 段落的装配上下文不完整**：探测、读原文、会话预览调用
+  `assemble()` 时只传了 `agent/scope`，漏了 `session`（DSH 真实装配还会带
+  `modelSelection/toolStep`）。依赖 `context.session` 的其它插件段落会拿到空值。
+  现在这些都按 `assembleContextFor` 至少带上 `agent` 与 `session`。
+- **complete 遮蔽被重复卸载**：注入回调把 section disposer 作为插件返回值，又在
+  卸载时手动调了一次；DSH 的 `systemPrompt.section` disposer 不是幂等的，二次调用
+  会误删同名的其它注册。现在只交给 scope fiber 统一卸载；`replacement` 字段也随
+  原段落保留；`retire` 通知段落不再被改写正文“复活”。
+- **`POST /state {enabled}` 是空操作**：路由把 `{ enabled }` 交给 `writeState`，
+  但合并逻辑只认 `global.enabled`，所以接口回 ok、磁盘没变。现在写回
+  `global.enabled` 并同步注入器。
+- **写入状态文件静默失败**：`writeState` 以前吞掉所有异常（只读/磁盘满时接口仍回
+  ok）。现在改为同目录临时文件 + rename 原子写，失败记日志并返回 `false`，
+  导入分支会据此中止并回滚刚建的提示词。
+- **提示词库目录/坏 catalog**：全新安装时 `prompts/` 目录还不存在，第一次保存
+  直接 ENOENT；`catalog.json` 不是 JSON 或顶层是数组时写入还会静默丢数据。
+  现在保存/批量保存自动建目录、原子写；坏 catalog 先备份成
+  `catalog.json.bak-<时间>-corrupt.json` 再按空库继续；catalog 缺失不再报红字。
+- **跨作用域复制提示词丢插入位置**：在某个 Agent 预设下改共享提示词会复制一条
+  专用副本，但副本的 `after` 掉成 `__end__`。现在沿用原条目的 `after`。
+- **删条目/删提示词后遗留锚点**：`prunePresets` 现在也清掉指向已删提示词的锚点。
+- **导入/导出**：
+  - 解析 Markdown 容忍 BOM / CRLF / 围栏后空格 / 末尾无换行；文件里前面有别的
+    代码块时会逐个候选找真正的预设块。
+  - 校验补全：提示词 id 去首尾空白后必须合法（只允许字母数字 `._-`）且有上限；
+    `genericPromptIds` / 变体 prompts / anchors / 选择清单类型不对直接拒收；
+    `__proto__` 等危险键拒收（写入对象也统一走安全键）。
+  - 旧包里的 `action: "disable"` 改写转成对应层的 `excluded`，不再被当成正文；
+    老包 `selection.sections` 里的内联改写正文会被抬进共享改写表（不再写盘时丢失）。
+  - 冲突改名避开包内后续的提示词 id（以前 `a` 冲突改成 `a-imported` 会和包里
+    原本的 `a-imported` 撞在一起，后一个被静默跳过）；导入先预检、支持
+    `store.saveMany` 一次写盘，中途失败回滚已创建的提示词文件。
+  - 导出改写正文时保留 `disable` 动作，不再一律写成 `replace`。
+- **装配兼容**：
+  - 监听 DSH 的 `system-prompt/change`，其它插件注册/改动系统段落（尤其
+    complete 段落）后自动重探一次遮蔽，避免缓存的原始人设过期（防自激循环）。
+  - 插件自己的事件处理（`agent/created` / `agent/disposed` / `seedAgents`）
+    全部兜住异常，任何错误都不会把 DSH 的会话创建/销毁流程带崩；同 id 换了新
+    agent 实例时会重建覆盖监听器，不会沿用旧 fiber。
+  - 会话预览的「改写净增减」以前把 selection 对象当覆盖表喂给 `planOverrides`，
+    永远算出 0；现在基于未改写原文与 `projectSelection` 实际计算；complete
+    段落里合并进去的个人提示词也算进「自加段落」。
+- **会话分配键**：`presetForSession` 支持 `session-` 前缀/大小写差异的键匹配；
+  指向已删除预设的显式分配不再悄悄回落全局。
+
+**回归**：94 项测试全过（逻辑/路由 37、独立 13、导入导出 22、界面 4、提示词作用域 8、
+complete/新会话 10）。
+
 ## v0.9.3 — 修：会话开始时的预设按 Agent 预设取变体（首次装配与空通用层）
 
 **症状**：

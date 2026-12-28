@@ -1,5 +1,7 @@
-import { estimateTokens } from "./prompt-library.mjs";
-import { normalizeOverrides, planOverrides } from "./section-overrides.mjs";
+import { estimateTokens, escapeTemplateBraces } from "./prompt-library.mjs";
+import { projectSelection } from "./prompt-selection.mjs";
+
+const READ_ORIGINAL = Symbol.for("system-prompt-manager.read-original");
 
 function messageTextOf(message) {
   try {
@@ -130,7 +132,7 @@ export async function previewSession({
 
   let assembly;
   try {
-    assembly = await sp.assemble({ agent, scope: agent });
+    assembly = await sp.assemble({ agent, session: agent.session, scope: agent });
   } catch (err) {
     return {
       error: `组装失败：${err?.message ?? String(err)}`,
@@ -154,6 +156,7 @@ export async function previewSession({
   const sections = (assembly?.sections ?? []).map((section) => ({
     name: section.name,
     complete: section.complete === true,
+    ...(section.interpolate === false ? { interpolate: false } : {}),
     ...cut(section.text),
   }));
   const contexts = (assembly?.contexts ?? []).map((context) => ({
@@ -194,26 +197,58 @@ export async function previewSession({
   let overridesDeltaCount = null;
   let overridesSectionsCleared = null;
   try {
-    const merged = normalizeOverrides(
-      typeof getSectionOverrides === "function" ? getSectionOverrides(sessionId, agent) : {},
-    );
-    const plan = planOverrides({
-      overrides: merged,
-      globalSections: sections.map((section) => ({ name: section.name, text: section.text ?? "" })),
-    });
-    let delta = 0;
-    let count = 0;
-    let cleared = 0;
-    for (const row of plan?.apply ?? []) {
-      const before = typeof row.original === "string" ? row.original : "";
-      const after = typeof row.text === "string" ? row.text : "";
-      delta += estimateTokens(after) - estimateTokens(before);
-      count += 1;
-      if (row.action === "disable") cleared += 1;
+    const selection =
+      typeof getSectionOverrides === "function" ? getSectionOverrides(sessionId, agent) : null;
+    const hasSelection =
+      selection &&
+      ((Array.isArray(selection.listed) && selection.listed.length > 0) ||
+        (Array.isArray(selection.excluded) && selection.excluded.length > 0) ||
+        Object.keys(selection.sections ?? {}).length > 0);
+    if (!hasSelection) {
+      overridesDelta = 0;
+      overridesDeltaCount = 0;
+      overridesSectionsCleared = 0;
+    } else {
+      // 读一遍未改写的原文来算「改写净增减」。以前这里把 selection 对象
+      // 当成覆盖表喂给 planOverrides，永远算出 0。
+      const original = await sp.assemble({
+        agent,
+        session: agent.session,
+        scope: agent,
+        [READ_ORIGINAL]: true,
+      });
+      const originalSections = Array.isArray(original?.sections) ? original.sections : [];
+      const originalByName = new Map(
+        originalSections
+          .filter((section) => section && typeof section.name === "string")
+          .map((section) => [section.name, section]),
+      );
+      const projected = projectSelection({
+        native: originalSections.map((section) => ({
+          name: section.name,
+          text: typeof section.text === "string" ? section.text : "",
+        })),
+        selection,
+      });
+      let delta = 0;
+      let count = 0;
+      let cleared = 0;
+      for (const row of projected.plan) {
+        if (row.mode !== "edited" && row.mode !== "dropped") continue;
+        const before = originalByName.get(row.name);
+        const beforeText = typeof before?.text === "string" ? before.text : "";
+        let afterText = row.mode === "dropped" ? "" : row.text;
+        if (row.mode === "edited" && before?.interpolate !== false) {
+          afterText = escapeTemplateBraces(afterText);
+        }
+        delta += estimateTokens(afterText) - estimateTokens(beforeText);
+        count += 1;
+        if (row.mode === "dropped") cleared += 1;
+      }
+      overridesDelta = delta;
+      overridesDeltaCount = count;
+      overridesSectionsCleared = cleared;
     }
-    overridesDelta = delta;
-    overridesDeltaCount = count;
-    overridesSectionsCleared = cleared;
   } catch {
     /* 算不出来就不报，避免展示不可靠的数字。 */
   }
@@ -226,9 +261,27 @@ export async function previewSession({
   const completeText = completeElsewhere
     .map((section) => (typeof section.text === "string" ? section.text : ""))
     .join("\n");
+  const completeInterpolates = completeElsewhere.some((section) => section.interpolate !== false);
   const promptTexts = myPrompts
-    .map((prompt) => (typeof prompt.text === "string" ? prompt.text : ""))
+    .map((prompt) => {
+      const raw = typeof prompt.text === "string" ? prompt.text : "";
+      return completeInterpolates ? escapeTemplateBraces(raw) : raw;
+    })
     .filter(Boolean);
+  // complete 段落会独占整份提示词：个人提示词是被合并进它的正文里的，
+  // 不能因为 sections 里没有同名段就算成「一条都没加」。
+  const embeddedPrompts =
+    completeElsewhere.length > 0
+      ? myPrompts.filter((prompt) => {
+          const raw = typeof prompt.text === "string" ? prompt.text : "";
+          const text = completeInterpolates ? escapeTemplateBraces(raw) : raw;
+          return !!text && completeText.includes(text);
+        })
+      : [];
+  const embeddedTokens = embeddedPrompts.reduce((sum, prompt) => {
+    const raw = typeof prompt.text === "string" ? prompt.text : "";
+    return sum + estimateTokens(completeInterpolates ? escapeTemplateBraces(raw) : raw);
+  }, 0);
   const promptsInsideComplete =
     promptTexts.length > 0 && promptTexts.every((text) => completeText.includes(text));
   if (
@@ -270,8 +323,9 @@ export async function previewSession({
     toolTokens,
     totalTokens: sectionTokens + contextTokens + toolTokens,
     sectionsOnlyTokens: sectionTokens,
-    oursSectionCount: mine.length,
-    oursSectionsTokens: mine.reduce((sum, section) => sum + (section.tokens || 0), 0),
+    oursSectionCount: mine.length + embeddedPrompts.length,
+    oursSectionsTokens:
+      mine.reduce((sum, section) => sum + (section.tokens || 0), 0) + embeddedTokens,
     overridesDeltaCount,
     overridesDeltaTokens: overridesDelta,
     overridesSectionsCleared,

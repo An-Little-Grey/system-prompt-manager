@@ -1,4 +1,6 @@
 // Preview, reload the prompt library, and assign a preset to a session.
+import { isSafeKey } from "../safe-keys.mjs";
+
 export async function handleSessions(request, url, deps) {
   const {
     ctx,
@@ -18,6 +20,18 @@ export async function handleSessions(request, url, deps) {
     jsonOf,
   } = deps;
   const path = url.pathname;// Preview, library reload, and session assignment endpoints.
+  const sessionKey = (id) => String(id ?? "").replace(/^session-/i, "").toLowerCase();
+  const deleteSessionKey = (map, sessionId) => {
+    const wanted = sessionKey(sessionId);
+    let changed = false;
+    for (const key of Object.keys(map)) {
+      if (key !== sessionId && sessionKey(key) === wanted) {
+        delete map[key];
+        changed = true;
+      }
+    }
+    return changed;
+  };
 if (path === PREVIEW_PATH && (request.method === "GET" || request.method === "POST")) {
   // v0.4.1 起预览改成「按 Agent 预设预览当前组合预设的最终系统提示词」，
   // 放在设置页用；会话页那个入口已经移除。
@@ -90,7 +104,7 @@ if (path === ASSIGN_PATH && request.method === "POST") {
     return jsonOf({ ok: false, error: "请求体不是合法 JSON" }, 400);
   }
   const sessionId = body?.sessionId;
-  if (typeof sessionId !== "string" || !sessionId) {
+  if (typeof sessionId !== "string" || !sessionId || !isSafeKey(sessionId)) {
     diag.lastPost = "missing-sessionId";
     return jsonOf({ ok: false, error: "缺少 sessionId" }, 400);
   }
@@ -113,6 +127,7 @@ if (path === ASSIGN_PATH && request.method === "POST") {
     const beforeFollow = readState();
     const nextFollow = { ...beforeFollow.assignments };
     delete nextFollow[sessionId];
+    deleteSessionKey(nextFollow, sessionId);
     writeState({ assignments: nextFollow });
     syncInjector(ctx);
     diag.lastPost = "assign:follow";
@@ -157,6 +172,7 @@ if (path === ASSIGN_PATH && request.method === "POST") {
   }
 
   const nextAssign = { ...before.assignments };
+  deleteSessionKey(nextAssign, sessionId);
   if (presetId === null) nextAssign[sessionId] = null;
   else nextAssign[sessionId] = presetId;
   writeState({ assignments: nextAssign });

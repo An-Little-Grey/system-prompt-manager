@@ -190,4 +190,54 @@ test("预设包导出/导入：提示词的 agentPreset 不丢", () => {
   assert.equal(parsed.preset.prompts[0].agentPreset, "chat");
 });
 
+test("跨作用域复制：副本沿用原条目的插入位置", () => {
+  const t = tempLibrary([
+    { id: "shared", name: "共享", mode: "append", file: "shared.md", text: "原正文", after: "tool:bash" },
+  ]);
+  try {
+    const result = t.store.save({
+      id: "shared",
+      name: "共享",
+      mode: "append",
+      text: "专用正文",
+      agentPreset: "chat",
+    });
+    assert.equal(result.ok, true);
+    const raw = JSON.parse(readFileSync(t.catalogPath, "utf8"));
+    const copy = raw.prompts.find((p) => p.id === result.id);
+    assert.equal(copy.after, "tool:bash", "副本不能掉到 __end__");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("批量创建（saveMany）：一次写盘；中途出错不留下半截文件", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pm-many-"));
+  const promptsDir = join(dir, "a", "b", "prompts");
+  const catalog = join(promptsDir, "catalog.json");
+  try {
+    const store = createPromptStore({ catalogPath: catalog, baseDir: promptsDir });
+    const ok = store.saveMany([
+      { id: "a", name: "A", mode: "append", text: "AAA", after: "__start__" },
+      { id: "b", name: "B", mode: "none", after: "__end__" },
+    ]);
+    assert.equal(ok.ok, true);
+    assert.deepEqual(ok.ids, ["a", "b"]);
+    const raw = JSON.parse(readFileSync(catalog, "utf8"));
+    assert.deepEqual(raw.prompts.map((p) => p.id), ["a", "b"]);
+    assert.equal(readFileSync(join(promptsDir, "a.md"), "utf8"), "AAA");
+    assert.equal(existsSync(join(promptsDir, "b.md")), false, "none 模式不写正文文件");
+    // 重复 id 整批拒绝，不写新文件也不破坏已有目录
+    const bad = store.saveMany([
+      { id: "c", name: "C", mode: "append", text: "CCC" },
+      { id: "c", name: "C2", mode: "append", text: "CCC2" },
+    ]);
+    assert.equal(bad.ok, false);
+    assert.equal(existsSync(join(promptsDir, "c.md")), false);
+    assert.deepEqual(JSON.parse(readFileSync(catalog, "utf8")).prompts.map((p) => p.id), ["a", "b"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 console.log(`\n${passed} 项通过${process.exitCode ? "（有失败）" : ""}`);

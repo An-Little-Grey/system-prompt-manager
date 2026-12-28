@@ -7,6 +7,10 @@
 //   · 读写某条预设下**某一个 Agent 预设**的那份内容；
 //   · 应用预设（全局 / 会话）—— 应用的是「预设」，具体用哪份内容在注入时
 //     按会话的 Agent 预设决定。
+import { isSafeKey } from "../safe-keys.mjs";
+
+const MAX_AGENT_PRESET_ID = 80;
+
 export async function handlePresets(request, url, deps) {
   const {
     PRESETS_PATH,
@@ -169,7 +173,12 @@ export async function handlePresets(request, url, deps) {
           const value = table[name];
           if (value) own[name] = value;
           const shared = exporting.sectionOverrides?.[name];
-          if ((value?.text ?? null) !== (shared?.text ?? null)) differs = true;
+          if (
+            (value?.text ?? null) !== (shared?.text ?? null) ||
+            (value?.action ?? "replace") !== (shared?.action ?? "replace")
+          ) {
+            differs = true;
+          }
         }
         if (differs) sectionOverridesByAgentPreset[agentPreset] = own;
       }
@@ -254,6 +263,13 @@ export async function handlePresets(request, url, deps) {
     /** 这次写的是哪个 Agent 预设的变体（null = 通用）。 */
     const targetAgentPreset =
       typeof body?.agentPreset === "string" && body.agentPreset ? body.agentPreset : null;
+    if (
+      targetAgentPreset &&
+      (!isSafeKey(targetAgentPreset) || targetAgentPreset.length > MAX_AGENT_PRESET_ID)
+    ) {
+      diag.lastPresets = "bad-agent-preset";
+      return jsonOf({ ok: false, error: "agentPreset 不合法" }, 400);
+    }
 
     // ── 导入 Markdown 预设包：先预览（import-preview）再落盘（import-commit）──
     //
@@ -341,37 +357,99 @@ export async function handlePresets(request, url, deps) {
         return jsonOf({ ok: true, preview });
       }
 
-      const rename =
+      let rename =
         typeof body?.name === "string" && body.name.trim() ? body.name.trim() : incoming.name;
+      // 同名预设自动改名，避免列表里出现两条同名组合分不清是哪条。
+      if (Object.values(state.presets).some((p) => p && p.name === rename)) {
+        const base = rename;
+        let n = 1;
+        rename = `${base}（导入）`;
+        while (Object.values(state.presets).some((p) => p && p.name === rename)) {
+          n += 1;
+          rename = `${base}（导入 ${n}）`;
+        }
+      }
       const taken = new Set(existingById.keys());
+      const incomingIds = new Set(incoming.prompts.map((p) => p.id));
       const promptIdMap = {};
+      const promptPlan = [];
       for (const p of incoming.prompts) {
         let id = p.id;
         // 同 id 且正文不同 → 另存一份，**不覆盖**用户现有的那条。
         const existing = existingById.get(id);
         const existingOwner = existing?.agentPreset ?? null;
         const sameOwner = existingOwner === (p.agentPreset || null);
-        if (existingById.has(id) && ((library.resolve(id)?.text ?? "") !== p.text || !sameOwner)) {
+        const hasExisting = existingById.has(id);
+        const differs = (library.resolve(id)?.text ?? "") !== p.text || !sameOwner;
+        if (hasExisting && differs) {
           let n = 2;
           id = `${p.id}-imported`;
-          while (taken.has(id)) id = `${p.id}-imported-${n++}`;
+          // 避开「现有库里的 id」和「包里后面的其它提示词 id」，
+          // 否则两个条目可能落到同一个 id 上，后一个被静默跳过。
+          while (taken.has(id) || incomingIds.has(id)) id = `${p.id}-imported-${n++}`;
+        } else if (hasExisting) {
+          // 同 id、同作用域、正文也一样：沿用现有条目，不重写。
+          promptIdMap[p.id] = id;
+          continue;
+        } else if (taken.has(id)) {
+          let n = 2;
+          const base = id;
+          while (taken.has(id)) id = `${base}-${n++}`;
         }
         promptIdMap[p.id] = id;
-        if (!taken.has(id)) {
-          const result = store.save({
-            id,
-            name: p.name,
-            description: p.description,
-            mode: p.mode,
-            text: p.text,
-            after: p.after,
-            agentPreset: p.agentPreset || null,
-          });
-          if (!result?.ok) {
-            diag.lastPresets = "import-save-prompt-failed";
-            return jsonOf({ error: result?.error || `提示词「${id}」写入失败` }, 400);
+        taken.add(id);
+        promptPlan.push({ p, id });
+      }
+
+      const createdIds = [];
+      const rollbackCreated = () => {
+        if (createdIds.length === 0 || typeof store.remove !== "function") return;
+        for (const cid of createdIds) {
+          try {
+            store.remove(cid);
+          } catch {
+            /* 回滚尽力而为 */
           }
-          taken.add(id);
+        }
+        if (typeof library.reload === "function") library.reload();
+      };
+      const writeInputOf = (item) => ({
+        id: item.id,
+        name: item.p.name,
+        description: item.p.description,
+        mode: item.p.mode,
+        text: item.p.text,
+        after: item.p.after,
+        agentPreset: item.p.agentPreset || null,
+      });
+
+      if (promptPlan.length > 0) {
+        if (typeof store.saveMany === "function") {
+          const saved = store.saveMany(promptPlan.map(writeInputOf));
+          if (!saved?.ok) {
+            diag.lastPresets = "import-save-prompt-failed";
+            return jsonOf({ error: saved?.error || "写入提示词失败" }, 400);
+          }
+          createdIds.push(...(Array.isArray(saved.ids) ? saved.ids : []));
+        } else {
+          for (const item of promptPlan) {
+            const result = store.save(writeInputOf(item));
+            if (!result?.ok) {
+              rollbackCreated();
+              diag.lastPresets = "import-save-prompt-failed";
+              return jsonOf(
+                { error: result?.error || `提示词「${item.id}」写入失败` },
+                400,
+              );
+            }
+            const actualId = typeof result.id === "string" && result.id ? result.id : item.id;
+            if (actualId !== item.id) {
+              for (const [oldId, mapped] of Object.entries(promptIdMap)) {
+                if (mapped === item.id) promptIdMap[oldId] = actualId;
+              }
+            }
+            createdIds.push(actualId);
+          }
         }
       }
       if (typeof library.reload === "function") library.reload();
@@ -450,7 +528,12 @@ export async function handlePresets(request, url, deps) {
           ...scopedPatch,
         };
       }
-      writeState(patch);
+      const wrote = writeState(patch);
+      if (wrote === false) {
+        rollbackCreated();
+        diag.lastPresets = "import-write-state-failed";
+        return jsonOf({ error: "写入状态文件失败，导入已中止" }, 500);
+      }
       syncInjector(ctx);
       diag.lastPresets = `import:${id}`;
       return jsonOf({
@@ -686,7 +769,11 @@ export async function handlePresets(request, url, deps) {
       const nextPresets = { ...s.presets };
       delete nextPresets[id];
       const patch = { presets: nextPresets };
-      if (s.global.presetId === id) patch.global = { ...s.global, presetId: null };
+      if (s.global.presetId === id) {
+        // 全局指针指向被删的预设：同时关掉全局开关，避免留下「开着但没有预设」
+        // 这种 /global 接口本身不允许的状态。
+        patch.global = { ...s.global, presetId: null, enabled: false };
+      }
       const nextAssign = {};
       let touched = false;
       for (const [sid, v] of Object.entries(s.assignments)) {

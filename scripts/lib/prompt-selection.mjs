@@ -40,7 +40,8 @@
 //     `excluded` 里有       →  **不进提示词**（这就是原来那个「关闭」动作）
 //     两个都没有            →  用 **dsh 原版**（跟着它升级走）
 
-import { OVERRIDE_ACTIONS, hashSectionText } from "./section-overrides.mjs";
+import { hashSectionText } from "./section-overrides.mjs";
+import { isSafeKey, setOwnKey } from "./safe-keys.mjs";
 
 /**
  * 「用户主动改过、但还没决定要不要进预设」的那一段，用的占位。
@@ -87,9 +88,9 @@ export function normalizeSelection(raw) {
   // ③ 段落正文 —— 被排除的段仍保留副本，取消勾选不应造成数据丢失
   if (raw.sections && typeof raw.sections === "object" && !Array.isArray(raw.sections)) {
     for (const [name, ov] of Object.entries(raw.sections)) {
-      if (typeof name !== "string" || !name) continue;
+      if (!isSafeKey(name)) continue;
       const norm = normalizeKeptOverride(ov);
-      if (norm !== null) out.sections[name] = norm;
+      if (norm !== null) setOwnKey(out.sections, name, norm);
     }
   }
 
@@ -124,7 +125,9 @@ function normalizeKeptOverride(raw) {
   if (text === null) return null;
   // 老数据里带 action 的照样收下（迁移友好），但只当作「改成这样」
   const action = typeof raw.action === "string" ? raw.action : null;
-  if (action !== null && !OVERRIDE_ACTIONS.includes(action)) return null;
+  // 老数据里带 action 的照样收下（迁移友好），但只认 replace；
+  // disable 由 excluded 名单表达，不能被当成一段「有正文的改写」。
+  if (action !== null && action !== "replace") return null;
   return {
     text,
     /** 拍下这份改动时，官方原文是什么 —— 用来判断「官方后来改过没有」 */

@@ -27,6 +27,24 @@
 
 ---
 
+## v0.9.0 — 适配 DSH 0.4.0-rc.1 + 设置页可开关 prompt_manager 工具（默认关）
+
+**DSH 0.4.0-rc.1 适配**：
+
+- `engines.dsh` 上限从 `<0.4.0-0` 提到 `<0.5.0-0`（0.4.0-rc.1 起不再被版本闸跳过）。
+- 0.4 的 `AgentRegistry` 删了 `roots()`（只剩 `get()` / `list()`）—— 启动时「把已存在
+  的顶层会话登记进来」的 `seedAgents` 改成两者都认（有 `roots` 先用，没有退到 `list()`）。
+- `dsh.compatibility.dshReleases` 加 `0.4.0-rc.1: compatible` 与对应 evidence。
+
+**新功能：设置页里能开关 `prompt_manager` 工具，默认禁用**：
+
+- 状态文件新增 `toolEnabled`（默认 false）。**关着 = 这个工具根本不注册**
+  （不是「注册了再在 execute 里拒绝」）—— 用 `ctx.tools.register()` 返回的
+  disposer 做开关，拨动后下一步即可生效，不用重启。
+- 「提示词组合」卡片下面多了一个复选框（`data-pm-tool-switch`）。
+- `POST /state { toolEnabled }` 设置开关并当场 syncTool；`GET /state` 与
+  `GET /edit` 都带 `toolEnabled`。
+
 ## v0.8.2 — 修：complete 段落（如 chat 预设的人设）改写不生效
 
 **症状**：在 chat 预设里改写原生段落 `deployment:persona-prefix`，保存成功，

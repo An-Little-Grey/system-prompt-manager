@@ -55,6 +55,7 @@ window.__ModuleLoader__.load({
       var NOTICE_ROW = api.style.NOTICE_ROW;
       var Tag = api.ui.Tag;
       var Modal = api.ui.Modal;
+      var Checkbox = api.ui.Checkbox;
       // ⚠️ 删除弹层的按钮用它 —— 没定义就是渲染期 ReferenceError，
       //    表现是**整页空白**（React 把整棵子树卸载掉）。
       var ActionButton = api.ui.ActionButton;
@@ -287,6 +288,8 @@ window.__ModuleLoader__.load({
               setList(d);
               // 总开关的本地态跟服务端对齐（第一次读、以及每次 refresh 之后）
               setEnabledDraft(d.enabled !== false);
+              // prompt_manager 工具开关（默认关）
+              setToolEnabledDraft(d.toolEnabled === true);
               // 刷新时把默认的草稿重置成服务端的值（丢弃未保存的勾选）
               // ⚠️ 这里原来读 `d.defaults`（老形状：一层裸 prompt id）。新模型里全局是
               //    「指向一条预设」（`d.global`），那套数据由**提示词组合卡片**管（combo 块），
@@ -348,6 +351,43 @@ window.__ModuleLoader__.load({
               });
           },
           [enabledDraft, flash, load, loadPresets],
+        );
+
+        /**
+         * prompt_manager 工具开关（**默认关**）。
+         *
+         * 走 `/state` POST { toolEnabled } —— 服务端写进状态文件，并**当场**
+         * 注册/注销工具（不用重启）。关着时工具根本不会注册给模型。
+         */
+        var toggleTool = react.useCallback(
+          function (next) {
+            setToolBusy(true);
+            return fetch(ROUTE_STATE, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ toolEnabled: next }),
+            })
+              .then(function (res) {
+                return res.json().then(function (j) {
+                  if (!res.ok) throw new Error((j && j.error) || "HTTP " + res.status);
+                  return j;
+                });
+              })
+              .then(function (d) {
+                if (!mountedRef.current) return null;
+                setToolEnabledDraft(d && d.toolEnabled === true);
+                setToolBusy(false);
+                flash((d && d.note) || "已更新");
+                return null;
+              })
+              .catch(function (e) {
+                if (!mountedRef.current) return null;
+                setToolBusy(false);
+                flash("失败：" + ((e && e.message) || String(e)));
+                return null;
+              });
+          },
+          [flash],
         );
 
         // ── 系统提示词段落：读取 / 改写 / 关掉 / 还原 ────────────────────────
@@ -1262,6 +1302,15 @@ function presetById(d, id) {
         var importPreview = importSt[0];
         var setImportPreview = importSt[1];
 
+        // ── prompt_manager 工具开关（默认关）───────────────────────────────
+        // 加在 hook 列表**末尾**（不动前面任何下标）。
+        var toolSt = react.useState(null);
+        var toolEnabledDraft = toolSt[0];
+        var setToolEnabledDraft = toolSt[1];
+        var toolBusySt = react.useState(false);
+        var toolBusy = toolBusySt[0];
+        var setToolBusy = toolBusySt[1];
+
         /** 第 1 步：把 Markdown 交给后端解析，拿回预览（包里有什么、撞不撞）。 */
         var previewImport = react.useCallback(
           function (markdown) {
@@ -1463,6 +1512,40 @@ function presetById(d, id) {
             ),
           );
         }
+
+        // ── prompt_manager 工具开关（**默认关**）───────────────────────────
+        //
+        // 这是「给模型用的诊断工具」：开着才会在对话里看到它。
+        // 默认关闭 —— 关着时工具根本不注册，模型也看不到。
+        body.push(
+          react.createElement(
+            "div",
+            {
+              key: "tool",
+              "data-pm-tool-switch": "1",
+              style: Object.assign({}, CARD, { padding: "12px 14px", marginBottom: "12px" }),
+            },
+            [
+              react.createElement(Checkbox, {
+                key: "c",
+                checked: toolEnabledDraft === true,
+                disabled: toolBusy === true || toolEnabledDraft === null,
+                label: "让模型可以调用 prompt_manager 工具（诊断用，默认关闭）",
+                title:
+                  "prompt_manager 是给模型看的诊断工具：查看提示词清单、会话挂载与诊断信息。" +
+                  "\n默认关闭。打开后，模型在下一轮就能看到并调用这个工具。",
+                onChange: function (next) {
+                  toggleTool(next === true);
+                },
+              }),
+              react.createElement(
+                "div",
+                { key: "h", style: Object.assign({}, STATUS_LINE, { marginTop: "6px" }) },
+                "默认关闭。打开后模型可以调用 prompt_manager 查看本插件的提示词清单、会话挂载和诊断信息。",
+              ),
+            ],
+          ),
+        );
 
         body.push(
           react.createElement("div", { key: "sections" },

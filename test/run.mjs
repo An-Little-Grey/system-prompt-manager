@@ -900,4 +900,83 @@ await testAsync("提示词库：move 省略 after 时只调顺序、不动锚点
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+// ── 9. prompt_manager 工具开关（默认关）──────────────────────────────────
+const { handleState } = await import(new URL("scripts/lib/routes/state.mjs", PLUGIN));
+
+await testAsync("状态路由：POST /state {toolEnabled} 写状态并立刻 syncTool", async () => {
+  const calls = [];
+  let synced = 0;
+  const deps = {
+    STATE_PATH: "/api/system-prompt-manager/state",
+    GLOBAL_PATH: "/api/system-prompt-manager/global",
+    ctx: {},
+    injectorOf: () => null,
+    readState: () => ({ global: { enabled: true, presetId: null }, toolEnabled: false }),
+    writeState: (p) => calls.push(p),
+    libraryList: () => [],
+    CATEGORIES: [],
+    presetSignature: () => "",
+    presetLabel: () => "",
+    publicDiag: () => ({}),
+    diag: {},
+    jsonOf,
+    syncInjector: () => {},
+    CATALOG_PATH: "",
+    variantOf: () => null,
+    isPresetEmpty: () => false,
+    getNotices: () => [],
+    agentPresets: { list: async () => [] },
+    syncTool: () => { synced += 1; },
+  };
+  const url = new URL("http://x/api/system-prompt-manager/state");
+  const res = await handleState(
+    new Request(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ toolEnabled: true }),
+    }),
+    url,
+    deps,
+  );
+  assert.equal(res.status, 200);
+  assert.equal(res.body.toolEnabled, true);
+  assert.deepEqual(calls, [{ toolEnabled: true }]);
+  assert.equal(synced, 1, "拨完开关要立刻对齐注册表");
+});
+
+await testAsync("状态路由：GET /state 带上当前 toolEnabled", async () => {
+  const deps = {
+    STATE_PATH: "/api/system-prompt-manager/state",
+    GLOBAL_PATH: "/api/system-prompt-manager/global",
+    ctx: {},
+    injectorOf: () => null,
+    readState: () => ({
+      global: { enabled: true, presetId: null },
+      assignments: {},
+      presets: {},
+      sectionOverrides: {},
+      sectionOverridesByAgentPreset: {},
+      toolEnabled: true,
+    }),
+    writeState: () => {},
+    libraryList: () => [],
+    CATEGORIES: [],
+    presetSignature: () => "",
+    presetLabel: () => "",
+    publicDiag: () => ({}),
+    diag: {},
+    jsonOf,
+    syncInjector: () => {},
+    CATALOG_PATH: "",
+    variantOf: () => null,
+    isPresetEmpty: () => false,
+    getNotices: () => [],
+    agentPresets: { list: async () => [] },
+  };
+  const url = new URL("http://x/api/system-prompt-manager/state");
+  const res = await handleState(new Request(url), url, deps);
+  assert.equal(res.status, 200);
+  assert.equal(res.body.toolEnabled, true);
+});
+
 console.log(`\n${passed} 项通过${process.exitCode ? "（有失败）" : ""}`);

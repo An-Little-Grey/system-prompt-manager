@@ -22,6 +22,7 @@ export async function handleState(request, url, deps) {
     isPresetEmpty,
     getNotices,
     agentPresets,
+    syncTool,
   } = deps;
   const path = url.pathname;
 if (path === STATE_PATH && request.method === "POST") {
@@ -30,6 +31,20 @@ if (path === STATE_PATH && request.method === "POST") {
     body = await request.json();
   } catch {
     return jsonOf({ error: "请求体不是合法 JSON" }, 400);
+  }
+  // prompt_manager 工具开关（默认关）。跟「提示词总开关」是两件事：
+  // 那个管注不注入，这个管要不要把诊断工具交给模型。
+  if ("toolEnabled" in (body ?? {})) {
+    const on = body.toolEnabled === true;
+    writeState({ toolEnabled: on });
+    if (typeof syncTool === "function") syncTool();
+    diag.lastTool = on ? "enabled" : "disabled";
+    return jsonOf({
+      ok: true,
+      toolEnabled: on,
+      toolRegistered: diag.toolRegistered === true,
+      note: on ? "已把 prompt_manager 工具交给模型" : "已把 prompt_manager 工具收回来",
+    });
   }
   if (!("enabled" in (body ?? {}))) {
     return jsonOf({ error: "缺少 enabled 字段" }, 400);
@@ -60,6 +75,7 @@ if (path === STATE_PATH && request.method === "GET") {
       assignments: st.assignments,
       global: st.global,
       enabled: st.global.enabled === true,
+      toolEnabled: st.toolEnabled === true,
       presets: Object.fromEntries(
         Object.entries(st.presets).map(([id, p]) => {
           const variant = typeof variantOf === "function" ? variantOf(p, askedAgentPreset) : null;

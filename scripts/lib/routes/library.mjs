@@ -66,6 +66,7 @@ if (path === EDIT_PATH && request.method === "GET") {
       presets: stEdit.presets,
       global: stEdit.global,
       enabled: stEdit.global.enabled === true,
+      toolEnabled: stEdit.toolEnabled === true,
       catalogPath: CATALOG_PATH,
       promptsDir: PROMPTS_DIR,
       libraryErrors: libraryErrors(),

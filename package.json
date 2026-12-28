@@ -1,6 +1,6 @@
 {
   "name": "system-prompt-manager",
-  "version": "0.8.2",
+  "version": "0.9.0",
   "description": "给 DeepSeek Harness 用的系统提示词管理器：把「个人提示词 + 系统提示词改动」存成预设，按 Agent 预设分别管理，并能改写、关闭、还原 DSH 的原生段落，还能看清模型实际收到的最终提示词。",
   "type": "module",
   "main": "./index.js",
@@ -25,7 +25,7 @@
   ],
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
-    "dsh": ">=0.2.1-alpha.1 <0.4.0-0"
+    "dsh": ">=0.2.1-alpha.1 <0.5.0-0"
   },
   "exports": {
     ".": "./index.js",
@@ -86,7 +86,7 @@
   "dsh": {
     "id": "system-prompt-manager",
     "name": "系统提示词管理",
-    "version": "0.8.2",
+    "version": "0.9.0",
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
@@ -134,7 +134,8 @@
         "0.2.0-rc.1": "compatible",
         "0.2.0-rc.2": "compatible",
         "0.2.1-alpha.1": "compatible",
-        "0.3.0-rc.4": "compatible"
+        "0.3.0-rc.4": "compatible",
+        "0.4.0-rc.1": "compatible"
       },
       "evidence": {
         "0.1.7-rc.2": {
@@ -156,6 +157,10 @@
         "0.3.0-rc.4": {
           "level": "tested",
           "details": "在本机 DSH 0.3.0-rc.4 上日常运行：设置页加载、按 Agent 预设分配置、段落改写、会话预览、消息发送均正常（v0.5.1 修的就是 0.3 下插入段落缺数值 order 导致 system/message 被判为非 JSON 可序列化的问题）。"
+        },
+        "0.4.0-rc.1": {
+          "level": "load-checked",
+          "details": "在本机 DSH 0.4.0-rc.1 上通过 `dsh --profile web --dump-config` 的版本闸与配置合成（不再被 engines.dsh 跳过）。0.4 的 Agent 注册表只剩 get/list（没有 roots），插件已改成两者都认；运行时行为待重启加载后复核。"
         }
       }
     },

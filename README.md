@@ -90,8 +90,8 @@ dsh plugin --profile <profile> add github:An-Little-Grey/system-prompt-manager
 
 ## 兼容性
 
-- `engines.dsh`: `>=0.2.1-alpha.1 <0.4.0-0`
-- 已实际验证：`0.1.7-rc.2`（Windows x64 真机）、`0.2.1-alpha.1`（隔离 profile 安装并启动）、`0.3.0-rc.4`（本仓库日常运行）
+- `engines.dsh`: `>=0.2.1-alpha.1 <0.5.0-0`
+- 已实际验证：`0.1.7-rc.2`（Windows x64 真机）、`0.2.1-alpha.1`（隔离 profile 安装并启动）、`0.3.0-rc.4`（本仓库日常运行）、`0.4.0-rc.1`（本机 DSH 0.4.0-rc.1，过版本闸）
 - 其余版本为 API 一致的推断，未列出的版本不声称兼容。依据与复现方法见 `package.json` 的 `dsh.compatibility`。
 
 ## 开发

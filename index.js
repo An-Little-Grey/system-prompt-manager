@@ -71,7 +71,7 @@ import { handleLibrary } from "./scripts/lib/routes/library.mjs";
 
 const PLUGIN_ID = "system-prompt-manager";
 const PLUGIN_NAME = "系统提示词管理";
-const PLUGIN_VERSION = "0.8.2";
+const PLUGIN_VERSION = "0.9.0";
 
 export const STATE_PATH = "/api/system-prompt-manager/state";
 export const ASSIGN_PATH = "/api/system-prompt-manager/assign";
@@ -319,11 +319,14 @@ const diag = {
     lastSections: null,
     lastPresets: null,
     lastToggle: null,
+    // prompt_manager 工具开关的最后一次拨动，以及它现在到底挂没挂上。
+    lastTool: null,
   lastSessionCheck: null,
   lastPreview: null,
   assignCount: 0,
   reloadCount: 0,
   editCount: 0,
+  toolRegistered: false,
 };
 
 const diagnostics = createDiagnostics({
@@ -398,6 +401,8 @@ const parsed = JSON.parse(readFileSync(stateFilePath(), "utf8"));
       sessionSectionOverrides: {},
       presets: {},
       rewriteStorage: parsed?.rewriteStorage === "shared-v1" ? "shared-v1" : "legacy",
+      // prompt_manager 工具默认**关闭**：设置页打开过才注册给模型。
+      toolEnabled: parsed?.toolEnabled === true,
       hasLoaded: parsed?.hasLoaded === true,
     };
     out.presets = normalizePresets(parsed?.presets);
@@ -465,6 +470,7 @@ const parsed = JSON.parse(readFileSync(stateFilePath(), "utf8"));
     sectionOverridesByAgentPreset: {},
     sessionSectionOverrides: {},
     presets: {},
+    toolEnabled: false,
     hasLoaded: false,
   };
   ensureDefaultPreset(fresh);
@@ -768,6 +774,11 @@ function writeState(state) {
       sessionSectionOverrides: {},
       presets,
       rewriteStorage: "shared-v1",
+      // prompt_manager 工具开关（默认关）。只在显式传了才改，否则跟着盘上那份。
+      toolEnabled:
+        state && "toolEnabled" in state
+          ? state.toolEnabled === true
+          : onDisk.toolEnabled === true,
       // v4：预设允许按 Agent 预设分别存内容（byAgentPreset）。
       schemaVersion: 4,
       hasLoaded: onDisk.hasLoaded === true,
@@ -948,7 +959,14 @@ function applyInner(ctx) {
   hostCtxRef = ctx;
 
   try {
-    const live = ctx.agents?.roots?.();
+    // 0.4 起 AgentRegistry 没有 roots() 了（只剩 get() / list()）—— 两个都认。
+    const registry = ctx.agents;
+    const live =
+      typeof registry?.roots === "function"
+        ? registry.roots()
+        : typeof registry?.list === "function"
+          ? registry.list()
+          : null;
     if (live) injector.seedAgents(live);
   } catch {
   }
@@ -1139,6 +1157,8 @@ function applyInner(ctx) {
           isPresetEmpty,
           getNotices: () => dataNotices.slice(),
           agentPresets,
+          // 设置页拨了 prompt_manager 工具开关之后，立刻对齐注册表（不用重启）。
+          syncTool: () => syncTool(),
         });
         if (stateResponse) return stateResponse;
 
@@ -1347,8 +1367,54 @@ function applyInner(ctx) {
     };
   });
 
+  // ── prompt_manager 工具：默认关，设置页打开才注册给模型 ───────────────────
+  //
+  // ⚠️ 为什么不「一直注册、执行时再返回一句已禁用」：工具只要注册了，模型每轮
+  //    都能看见它、也可能调用它 —— 那等于没关。开关必须落在**注册 / 注销**上。
+  //
+  // ⚠️ 注销用 `register()` 返回的 disposer。同一个 scope 里重复注册同名工具会抛
+  //    错，所以必须保证同一时刻只有一个 disposer（靠 `toolDispose` 这个闸）。
+  let toolDispose = null;
+
+  /** 按盘上的 `toolEnabled` 对齐「工具挂没挂上」。返回这次有没有真的变过。 */
+  function syncTool() {
+    const want = readState().toolEnabled === true;
+    if (want) {
+      if (toolDispose) return false;
+      try {
+        toolDispose = ctx.tools.register(promptTool);
+        diag.toolRegistered = true;
+      } catch (err) {
+        toolDispose = null;
+        diag.toolRegistered = false;
+        console.error(`[${PLUGIN_ID}] 注册 prompt_manager 失败：${err?.message ?? String(err)}`);
+      }
+      return true;
+    }
+    if (!toolDispose) {
+      diag.toolRegistered = false;
+      return false;
+    }
+    try {
+      toolDispose();
+    } catch {
+    }
+    toolDispose = null;
+    diag.toolRegistered = false;
+    return true;
+  }
+
   ctx.effect(() => {
-    ctx.tools.register(promptTool);
+    syncTool();
+    return () => {
+      if (!toolDispose) return;
+      try {
+        toolDispose();
+      } catch {
+      }
+      toolDispose = null;
+      diag.toolRegistered = false;
+    };
   });
 
   beat("ready", { counts: heartbeatCounts(library) });

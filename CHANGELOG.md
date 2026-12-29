@@ -27,6 +27,33 @@
 
 ---
 
+## v0.9.5 — 修：系统提示词注入全部静默失效（Cordis inject 回调是异步的）
+
+**症状**：不管是在 Web 端还是迁移后的桌面端，个人提示词与原生段落改写都不再生效；
+会话的系统提示词里看不到任何 `system-prompt-manager:*` 段落，但设置页里配置一切正常，
+心跳也显示插件已加载（`routes: 8`、`sectionSlots: 32`）。
+
+**原因**：v0.9.4 为了避免二次卸载 section disposer，删掉了 `ctx.inject()` 回调的
+返回值，改成在 `agent.ctx.inject(["systemPrompt"], …)` 返回后**同步**检查
+`listenerDispose` / `sectionDispose` 有没有拿到；拿不到就认为挂载失败并立刻
+`fiber.dispose()`。但 Cordis 4 的 `ctx.inject()` 是异步启动的：`inject()` 返回时
+回调还没运行，回调产物必然是 `undefined`。于是瀑布监听器和 complete 遮蔽每次都被
+当成失败销毁，注入从此全部静默失效。
+
+**修法**：
+
+- 段落覆盖监听不再在 `inject()` 返回后同步判成败，只保留 fiber，由 Cordis 的
+  fiber 统一卸载 `scope.on()` 注册的监听器；同时记录一个 `ready` Promise 暴露给
+  `agent/created`。
+- complete 遮蔽安装改成 `await fiber`（等 Cordis 启动完成、回调跑过）再检查
+  section 是否注册成功，避免在回调尚未执行时误判并销毁 fiber。
+- `handleAgentCreated` 返回的 Promise 同时等待「段落覆盖监听就绪」与「complete
+  探测完成」，保证新会话第一轮装配前两者都已挂好。
+- 测试里的假宿主复刻 Cordis 4 的异步 `ctx.inject()`（microtask 启动、fiber 可
+  await、dispose 语义），让这类同步/异步时序回归能被测试抓到。
+
+（回归：测试总数不变，94 项全部通过。）
+
 ## v0.9.4 — 全面排查：外部数据容错、模板插值、其它插件兼容与装配上下文
 
 这一版是对整条链路的审计修复，重点在**外部数据**（导入的 Markdown / 手改的

@@ -139,6 +139,7 @@ function makeHarness({ native, selection, prompts = {} }) {
       inject(deps, callback) {
         assert.deepEqual(deps, ["systemPrompt"]);
         const cleanups = [];
+        let disposed = false;
         const scope = {
           systemPrompt: {
             section(def) {
@@ -158,13 +159,21 @@ function makeHarness({ native, selection, prompts = {} }) {
             return dispose;
           },
         };
-        const returned = callback(scope);
-        let disposed = false;
+        // 复刻真实 Cordis 4 的 `ctx.inject()`：回调不是同步执行的，要等
+        // microtask（返回的 fiber 可 await 到回调跑完）。v0.9.4 的回归正是
+        // 在同步时刻检查回调产物导致的，假宿主必须保持这个时序。
+        const task = Promise.resolve().then(() => {
+          if (disposed) return;
+          const returned = callback(scope);
+          if (typeof returned === "function") cleanups.push(returned);
+        });
         const fiber = {
+          then(onFulfilled, onRejected) {
+            return task.then(onFulfilled, onRejected);
+          },
           dispose() {
             if (disposed) return;
             disposed = true;
-            if (typeof returned === "function") returned();
             for (const cleanup of cleanups.reverse()) cleanup();
           },
         };
@@ -420,7 +429,7 @@ await testAsync("新会话按 Agent 预设取变体：chat / standard 各用各�
       variants[agent?.session?.header?.agentPreset] ?? null,
   });
   injector.restore({ assignments: {}, defaults: [] });
-  injector.handleAgentCreated(harness.agent);
+  await injector.handleAgentCreated(harness.agent);
 
   assert.deepEqual(injector.stateOf("session-test").promptIds, ["chat-only"]);
   assert.equal(

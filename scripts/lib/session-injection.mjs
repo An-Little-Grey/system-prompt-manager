@@ -335,6 +335,14 @@ export function createSessionInjector({
         log("安装 complete 段落遮蔽失败：", err?.message ?? String(err));
         return;
       }
+      // ⚠️ Cordis 的 inject 回调是异步执行的，必须等 fiber 启动完成（回调跑过）
+      //    再检查 section 有没有注册上。以前同步检查 `sectionDispose` 会在回调
+      //    还没跑时误判失败并销毁 fiber，导致 complete 遮蔽永远装不上。
+      try {
+        if (fiber && typeof fiber.then === "function") await fiber;
+      } catch (err) {
+        log("等待 complete 遮蔽安装失败：", err?.message ?? String(err));
+      }
       if (typeof sectionDispose !== "function") {
         try {
           if (typeof fiber === "function") fiber();
@@ -406,11 +414,10 @@ export function createSessionInjector({
       }
     }
 
-    let listenerDispose = null;
     let fiber = null;
     try {
       fiber = agent.ctx.inject(["systemPrompt"], (scope) => {
-        listenerDispose = scope.on("system-prompt/assemble", async (_assembly, context, next) => {
+        scope.on("system-prompt/assemble", async (_assembly, context, next) => {
           const result = await next();
           // 插件自己在读「原文」时放行（见 READ_ORIGINAL 的说明）
           if (context && context[READ_ORIGINAL] === true) return result;
@@ -512,17 +519,27 @@ export function createSessionInjector({
       return;
     }
 
-    if (typeof listenerDispose !== "function") {
-      try {
-        if (typeof fiber === "function") fiber();
-        else if (fiber && typeof fiber.dispose === "function") fiber.dispose();
-      } catch {
-        /* 忽略 */
-      }
-      return;
-    }
+    // ⚠️ 这里**不能**同步判断 inject 的回调有没有跑过就决定成败：
+    //    Cordis 的 `ctx.inject(deps, callback)` 是异步启动的 —— 即使
+    //    `systemPrompt` 已经可用，回调也要等一个 microtask 才执行（实测
+    //    Cordis 4：`ctx.inject()` 返回时回调尚未运行）。以前正是因为在
+    //    这里同步检查 `listenerDispose` 发现还是 null，就把刚建的 fiber
+    //    当成失败销毁了，瀑布监听器一个都没装上，所有注入静默失效。
+    //    现在只保留 fiber，清理交给它统一卸载（`scope.on` 的监听器已经
+    //    归属这个 fiber，会随之移除）。ready 供 agent/created 等它装好，
+    //    保证第一轮装配前监听器一定在位。
+    const ready =
+      fiber && typeof fiber.then === "function"
+        ? Promise.resolve(fiber).then(
+            () => undefined,
+            (err) => {
+              log("等待段落覆盖监听安装失败：", err?.message ?? String(err));
+            },
+          )
+        : Promise.resolve();
     overrideHooks.set(agentId, {
       agent,
+      ready,
       dispose: () => {
         try {
           if (typeof fiber === "function") fiber();
@@ -957,8 +974,15 @@ export function createSessionInjector({
       try {
         const agentId = sessionIdOf(agent);
         const pending = agentId ? completeProbes.get(agentId) : null;
-        if (pending && typeof pending.then === "function") {
-          return pending.then(() => registered, () => registered);
+        const hookReady = agentId ? overrideHooks.get(agentId)?.ready : null;
+        const waits = [];
+        if (pending && typeof pending.then === "function") waits.push(pending);
+        if (hookReady && typeof hookReady.then === "function") waits.push(hookReady);
+        if (waits.length > 0) {
+          return Promise.all(waits.map((p) => Promise.resolve(p).catch(() => undefined))).then(
+            () => registered,
+            () => registered,
+          );
         }
       } catch {
         /* 忽略，照常返回 */

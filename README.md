@@ -127,3 +127,5 @@ CHANGELOG.md          版本记录（每条都写「改了什么、为什么」�
 ## 授权
 
 MIT，见 [LICENSE](LICENSE)。
+
+[![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
